@@ -18,13 +18,17 @@ jobs:
       - name: Unit tests
         run: cargo test --locked
       - name: Release build (test harness only)
-        run: cargo build --release --locked
+        run: cargo build --release --locked --bins
       - name: Smoke CLI
-        run: ./target/release/dotstack-m0.exe --help
+        run: |
+          ./target/release/dotstack-m0.exe --help
+          ./target/release/dotstack-m02.exe --help
+      - name: Stage portable test package
+        run: |
+          New-Item -ItemType Directory -Path package
+          Copy-Item target/release/dotstack-m02.exe,docs/M02.md,run-m02.cmd -Destination package
       - uses: actions/upload-artifact@v4
         with:
-          name: dotstack-m0-windows-x64
-          path: |
-            target/release/dotstack-m0.exe
-            docs/M0.md
+          name: dotstack-m02-windows-x64
+          path: package/
           if-no-files-found: error
