@@ -15,12 +15,6 @@ jobs:
           rustup update stable
           rustup default stable
           rustc --version
-      - name: Resolve M1 dependency lockfile
-        run: |
-          cargo generate-lockfile
-          Write-Output "DOTSTACK_LOCK_BEGIN"
-          Get-Content Cargo.lock
-          Write-Output "DOTSTACK_LOCK_END"
       - name: Unit tests
         run: cargo test --locked
       - name: Release build (test harness only)
