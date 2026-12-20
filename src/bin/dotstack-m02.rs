@@ -137,7 +137,7 @@ fn ten_graph()->String{
     parts.join(";")
 }
 fn ten_args(src:&Path,out:&Path,enc:&str)->R<Vec<String>>{
-    let mut v=a(&["-hide_banner","-nostdin","-n","-loglevel","verbose","-benchmark","-init_hw_device","vulkan=vk:0,disable_multiplane=1","-init_hw_device","cuda=cu@vk","-filter_hw_device","cu"]);
+    let mut v=a(&["-hide_banner","-nostdin","-n","-loglevel","verbose","-benchmark","-init_hw_device","vulkan=vk:0,disable_multiplane=1,disable_host_image_copy=1","-init_hw_device","cuda=cu@vk","-filter_hw_device","cu"]);
     for _ in 0..4{add(&mut v,&["-hwaccel","cuda","-hwaccel_device","cu","-hwaccel_output_format","cuda","-c:v","hevc_cuvid","-i",&path(&src.join("ramp10.mp4"))?]);}
     add(&mut v,&["-filter_complex",&ten_graph(),"-map","[v]","-an","-c:v",enc,"-pix_fmt","cuda","-preset","p4","-rc","constqp","-qp","1"]);
     if enc=="hevc_nvenc"{add(&mut v,&["-profile:v","main10"]);}
@@ -218,6 +218,17 @@ fn suite(ff:&str,probe:&str,out:&Path,ten_only:bool)->R<bool>{
         }
     }
     }
+    // FGS G04c capability probe: isolate Vulkan -> CUDA from the four-input libplacebo graph.
+    let interop=a(&["-hide_banner","-nostdin","-loglevel","verbose","-init_hw_device",
+        "vulkan=vk:0,disable_multiplane=1,disable_host_image_copy=1","-filter_hw_device","vk",
+        "-f","lavfi","-i","testsrc2=size=1280x720:rate=30",
+        "-vf","format=p010le,hwupload,scale_vulkan=w=640:h=360,hwupload=derive_device=cuda",
+        "-c:v","hevc_nvenc","-gpu","0","-profile:v","main10","-frames:v","3","-f","null","-"]);
+    match logged(ff,&interop,&out.join("fgs-interop-probe.log")).and_then(|o|checked(o,"FGS interop probe")){
+        Ok(())=>report.push_str("FGS-style P010 Vulkan -> CUDA probe: PASS\n"),
+        Err(e)=>report.push_str(&format!("FGS-style P010 Vulkan -> CUDA probe: FAIL ({e})\n")),
+    }
+    fs::write(out.join("summary.txt"),&report)?;
     match ten_fixture(ff,&src){
         Err(e)=>{report.push_str(&format!("P010 FIXTURE_ERROR {e}\n"));ok=false;},
         Ok(())=>{
@@ -303,7 +314,7 @@ mod tests{
     #[test]fn p010_interop_device(){
         for enc in ["hevc_nvenc","av1_nvenc"]{
             let v=ten_args(Path::new("fixtures"),Path::new("output.mp4"),enc).unwrap();
-            assert!(v.iter().any(|x|x=="vulkan=vk:0,disable_multiplane=1"));
+            assert!(v.iter().any(|x|x=="vulkan=vk:0,disable_multiplane=1,disable_host_image_copy=1"));
             assert!(!v.iter().any(|x|x.contains("hwdownload")||x.contains("format=nv12")));
         }
     }
