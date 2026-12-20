@@ -137,7 +137,7 @@ fn ten_graph()->String{
     parts.join(";")
 }
 fn ten_args(src:&Path,out:&Path,enc:&str)->R<Vec<String>>{
-    let mut v=a(&["-hide_banner","-nostdin","-n","-loglevel","verbose","-benchmark","-init_hw_device","vulkan=vk:0","-init_hw_device","cuda=cu@vk","-filter_hw_device","cu"]);
+    let mut v=a(&["-hide_banner","-nostdin","-n","-loglevel","verbose","-benchmark","-init_hw_device","vulkan=vk:0,disable_multiplane=1","-init_hw_device","cuda=cu@vk","-filter_hw_device","cu"]);
     for _ in 0..4{add(&mut v,&["-hwaccel","cuda","-hwaccel_device","cu","-hwaccel_output_format","cuda","-c:v","hevc_cuvid","-i",&path(&src.join("ramp10.mp4"))?]);}
     add(&mut v,&["-filter_complex",&ten_graph(),"-map","[v]","-an","-c:v",enc,"-pix_fmt","cuda","-preset","p4","-rc","constqp","-qp","1"]);
     if enc=="hevc_nvenc"{add(&mut v,&["-profile:v","main10"]);}
@@ -187,7 +187,7 @@ fn record(dir:&Path,enc:&str,result:R<()>,secs:f64,frames:u32,report:&mut String
     println!("{}",report.lines().last().unwrap_or(""));
     Ok(pass)
 }
-fn suite(ff:&str,probe:&str,out:&Path)->R<bool>{
+fn suite(ff:&str,probe:&str,out:&Path,ten_only:bool)->R<bool>{
     let mut report=String::from("M0.2 mixed media/timing (NV12) and P010 Vulkan candidate\n");
     let mut csv=String::from("case,encoder,status,wall_seconds,fps\n");
     for (name,v) in [("version",vec!["-version"]),("filters",vec!["-hide_banner","-filters"]),("libplacebo",vec!["-hide_banner","-h","filter=libplacebo"]),("vulkan",vec!["-hide_banner","-hwaccels"]),("scale_cuda",vec!["-hide_banner","-h","filter=scale_cuda"])]{
@@ -195,8 +195,11 @@ fn suite(ff:&str,probe:&str,out:&Path)->R<bool>{
     }
     let _=logged("nvidia-smi",&a(&["--query-gpu=index,name,driver_version,memory.total","--format=csv"]),&out.join("gpu-info.log"));
     let src=out.join("fixtures");fs::create_dir(&src)?;
-    let mixed_fixtures=[Kind::VideoA,Kind::VideoB,Kind::Image,Kind::Gif].into_iter().try_for_each(|k|fixture(ff,&src,k));
     let mut ok=true;
+    if ten_only{
+        report.push_str("Mixed NV12 cases: SKIPPED (already passed; P010-only retest)\n");
+    }else{
+    let mixed_fixtures=[Kind::VideoA,Kind::VideoB,Kind::Image,Kind::Gif].into_iter().try_for_each(|k|fixture(ff,&src,k));
     match mixed_fixtures {
         Err(e)=>{report.push_str(&format!("MIXED FIXTURE_ERROR {e}\n"));ok=false;},
         Ok(())=>{
@@ -213,6 +216,7 @@ fn suite(ff:&str,probe:&str,out:&Path)->R<bool>{
                 }
             }
         }
+    }
     }
     match ten_fixture(ff,&src){
         Err(e)=>{report.push_str(&format!("P010 FIXTURE_ERROR {e}\n"));ok=false;},
@@ -266,18 +270,20 @@ fn zip_report(out:&Path)->R<PathBuf>{
 fn run()->R<bool>{
     let stamp=SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let mut ff="ffmpeg".to_owned();let mut probe="ffprobe".to_owned();let mut out=PathBuf::from(format!("m02-results-{stamp}"));
+    let mut ten_only=false;
     let mut v=env::args().skip(1);
     while let Some(k)=v.next(){
         match k.as_str(){
             "--ffmpeg"=>ff=v.next().ok_or("missing ffmpeg path")?,
             "--ffprobe"=>probe=v.next().ok_or("missing ffprobe path")?,
             "--out"=>out=PathBuf::from(v.next().ok_or("missing result path")?),
-            "--help"=>{println!("dotstack-m02 --ffmpeg PATH --ffprobe PATH [--out NEW_DIR] (creates report ZIP automatically)");return Ok(true)},
+            "--ten-only"=>ten_only=true,
+            "--help"=>{println!("dotstack-m02 --ffmpeg PATH --ffprobe PATH [--out NEW_DIR] [--ten-only] (creates report ZIP automatically)");return Ok(true)},
             _=>return Err(format!("unknown option: {k}").into())
         }
     }
     fs::create_dir(&out)?;
-    let result=suite(&ff,&probe,&out);
+    let result=suite(&ff,&probe,&out,ten_only);
     if let Err(e)=&result{fs::write(out.join("harness-error.txt"),format!("{e}\n"))?;}
     let zip=zip_report(&out)?;
     println!("REPORT ZIP: {}",zip.display());
@@ -293,6 +299,13 @@ mod tests{
         assert_eq!(expected(Kind::Gif,22),RED);assert_eq!(expected(Kind::Gif,37),GREEN);
         assert_eq!(expected(Kind::VideoB,7),BLACK);assert_eq!(expected(Kind::VideoB,22),BLUE);assert_eq!(expected(Kind::VideoB,67),YELLOW);
         assert!(ten_graph().contains("format=p010le"));assert!(!ten_graph().contains("format=nv12"));
+    }
+    #[test]fn p010_interop_device(){
+        for enc in ["hevc_nvenc","av1_nvenc"]{
+            let v=ten_args(Path::new("fixtures"),Path::new("output.mp4"),enc).unwrap();
+            assert!(v.iter().any(|x|x=="vulkan=vk:0,disable_multiplane=1"));
+            assert!(!v.iter().any(|x|x.contains("hwdownload")||x.contains("format=nv12")));
+        }
     }
     #[test]fn report_zip(){
         let root=env::temp_dir().join(format!("dotstack-zip-test-{}",std::process::id()));

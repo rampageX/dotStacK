@@ -9,7 +9,7 @@ if not exist "%FF%\ffmpeg.exe" (
   pause
   exit /b 2
 )
-dotstack-m02.exe --ffmpeg "%FF%\ffmpeg.exe" --ffprobe "%FF%\ffprobe.exe"
+dotstack-m02.exe --ffmpeg "%FF%\ffmpeg.exe" --ffprobe "%FF%\ffprobe.exe" --ten-only
 set "RC=%ERRORLEVEL%"
 echo Exit code: %RC%
 pause
