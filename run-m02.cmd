@@ -1,7 +1,7 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-set "FF=E:\EnCoder\FFMpeg\x64\bin"
+set "FF=E:\EnCoder\FFMpeg\git\bin"
 if not exist "%FF%\ffmpeg.exe" set "FF=%~dp0"
 if not exist "%FF%\ffmpeg.exe" (
   echo FFmpeg not found next to the test tool or in the configured directory.
