@@ -1,0 +1,9 @@
+[package]
+name = "dotstack"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "dotstack-m0"
+path = "src/main.rs"

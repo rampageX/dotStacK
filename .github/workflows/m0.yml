@@ -1,0 +1,30 @@
+name: M0 Windows build and unit tests
+on:
+  push:
+    branches: ['test/m0-gpu']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust stable MSVC
+        run: |
+          rustup update stable
+          rustup default stable
+          rustc --version
+      - name: Unit tests
+        run: cargo test --locked
+      - name: Release build (test harness only)
+        run: cargo build --release --locked
+      - name: Smoke CLI
+        run: ./target/release/dotstack-m0.exe --help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dotstack-m0-windows-x64
+          path: |
+            target/release/dotstack-m0.exe
+            docs/M0.md
+          if-no-files-found: error
