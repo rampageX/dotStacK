@@ -188,7 +188,7 @@ fn record(dir:&Path,enc:&str,result:R<()>,secs:f64,frames:u32,report:&mut String
     Ok(pass)
 }
 fn suite(ff:&str,probe:&str,out:&Path,ten_only:bool)->R<bool>{
-    let mut report=String::from("M0.2 mixed media/timing (NV12) and P010 Vulkan candidate\n");
+    let mut report=format!("M0.2 interop V4; build={}\n",option_env!("DOTSTACK_BUILD_ID").unwrap_or("local"));
     let mut csv=String::from("case,encoder,status,wall_seconds,fps\n");
     for (name,v) in [("version",vec!["-version"]),("filters",vec!["-hide_banner","-filters"]),("libplacebo",vec!["-hide_banner","-h","filter=libplacebo"]),("vulkan",vec!["-hide_banner","-hwaccels"]),("scale_cuda",vec!["-hide_banner","-h","filter=scale_cuda"])]{
         logged(ff,&a(&v),&out.join(format!("{name}.log")))?;
@@ -224,11 +224,31 @@ fn suite(ff:&str,probe:&str,out:&Path,ten_only:bool)->R<bool>{
         "-f","lavfi","-i","testsrc2=size=1280x720:rate=30",
         "-vf","format=p010le,hwupload,scale_vulkan=w=640:h=360,hwupload=derive_device=cuda",
         "-c:v","hevc_nvenc","-gpu","0","-profile:v","main10","-frames:v","3","-f","null","-"]);
-    match logged(ff,&interop,&out.join("fgs-interop-probe.log")).and_then(|o|checked(o,"FGS interop probe")){
-        Ok(())=>report.push_str("FGS-style P010 Vulkan -> CUDA probe: PASS\n"),
-        Err(e)=>report.push_str(&format!("FGS-style P010 Vulkan -> CUDA probe: FAIL ({e})\n")),
+    let baseline=match logged(ff,&interop,&out.join("fgs-interop-probe.log")).and_then(|o|checked(o,"FGS interop probe")){
+        Ok(())=>{report.push_str("FGS-style P010 Vulkan -> CUDA probe: PASS\n");true},
+        Err(e)=>{report.push_str(&format!("FGS-style P010 Vulkan -> CUDA probe: FAIL ({e})\n"));false},
+    };
+    // Small independent probes; no production CPU fallback. Host readback is diagnostic only.
+    for (name,filter,profile) in [
+        ("nv12-upload","format=nv12,hwupload,scale_vulkan=w=640:h=360,hwupload=derive_device=cuda","main"),
+        ("p010-map","format=p010le,hwupload,scale_vulkan=w=640:h=360,hwmap=derive_device=cuda:mode=read+direct","main10"),
+        ("p010-readback-control","format=p010le,hwupload,scale_vulkan=w=640:h=360,hwdownload,format=p010le","main10"),
+    ]{
+        let mut v=interop.clone();
+        let vf=v.iter().position(|x|x=="-vf").unwrap();v[vf+1]=filter.into();
+        let pf=v.iter().position(|x|x=="-profile:v").unwrap();v[pf+1]=profile.into();
+        match logged(ff,&v,&out.join(format!("{name}.log"))).and_then(|o|checked(o,name)){
+            Ok(())=>report.push_str(&format!("{name}: PASS\n")),
+            Err(e)=>report.push_str(&format!("{name}: FAIL ({e})\n")),
+        }
+        println!("{}",report.lines().last().unwrap_or(""));
     }
     fs::write(out.join("summary.txt"),&report)?;
+    if ten_only && !baseline {
+        report.push_str("Four-input P010 encodes: SKIPPED (baseline interop failed; diagnostics only)\n");
+        fs::write(out.join("summary.txt"),&report)?;fs::write(out.join("results.csv"),&csv)?;
+        return Ok(false);
+    }
     match ten_fixture(ff,&src){
         Err(e)=>{report.push_str(&format!("P010 FIXTURE_ERROR {e}\n"));ok=false;},
         Ok(())=>{
@@ -280,7 +300,7 @@ fn zip_report(out:&Path)->R<PathBuf>{
 }
 fn run()->R<bool>{
     let stamp=SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    let mut ff="ffmpeg".to_owned();let mut probe="ffprobe".to_owned();let mut out=PathBuf::from(format!("m02-results-{stamp}"));
+    let mut ff="ffmpeg".to_owned();let mut probe="ffprobe".to_owned();let mut out=PathBuf::from(format!("m02-interop-v4-{}-{stamp}",option_env!("DOTSTACK_BUILD_ID").unwrap_or("local")));
     let mut ten_only=false;
     let mut v=env::args().skip(1);
     while let Some(k)=v.next(){

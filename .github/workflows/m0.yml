@@ -18,6 +18,8 @@ jobs:
       - name: Unit tests
         run: cargo test --locked
       - name: Release build (test harness only)
+        env:
+          DOTSTACK_BUILD_ID: ${{ github.sha }}
         run: cargo build --release --locked --bins
       - name: Smoke CLI
         run: |
@@ -26,9 +28,11 @@ jobs:
       - name: Stage portable test package
         run: |
           New-Item -ItemType Directory -Path package
-          Copy-Item target/release/dotstack-m02.exe,docs/M02.md,run-m02.cmd -Destination package
+          Copy-Item target/release/dotstack-m02.exe package/dotstack-m02-interop-v4.exe
+          Copy-Item docs/M02.md,run-m02.cmd -Destination package
+          Rename-Item package/run-m02.cmd run-m02-interop-v4.cmd
       - uses: actions/upload-artifact@v4
         with:
-          name: dotstack-m02-p010-retest-windows-x64
+          name: dotstack-m02-interop-v4-${{ github.sha }}-windows-x64
           path: package/
           if-no-files-found: error
