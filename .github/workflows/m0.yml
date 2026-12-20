@@ -15,6 +15,12 @@ jobs:
           rustup update stable
           rustup default stable
           rustc --version
+      - name: Resolve M1 dependency lockfile
+        run: |
+          cargo generate-lockfile
+          Write-Output "DOTSTACK_LOCK_BEGIN"
+          Get-Content Cargo.lock
+          Write-Output "DOTSTACK_LOCK_END"
       - name: Unit tests
         run: cargo test --locked
       - name: Release build (test harness only)
@@ -26,12 +32,13 @@ jobs:
           ./target/release/dotstack-m0.exe --help
           ./target/release/dotstack-m02.exe --help
           ./target/release/dotstack-m03.exe --help
+          ./target/release/dotstack-m1.exe --help
       - name: Stage portable test package
         run: |
           New-Item -ItemType Directory -Path package
-          Copy-Item target/release/dotstack-m03.exe,docs/M03.md,run-m03.cmd -Destination package
+          Copy-Item target/release/dotstack-m1.exe,docs/M11.md,run-m11.cmd -Destination package
       - uses: actions/upload-artifact@v4
         with:
-          name: dotstack-m03-${{ github.sha }}-windows-x64
+          name: dotstack-m11-${{ github.sha }}-windows-x64
           path: package/
           if-no-files-found: error

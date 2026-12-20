@@ -2,4 +2,4 @@
 
 GPU-first video layout and composition tool.
 
-This is the experimental M0 branch, not a release. See [M0 feasibility and test instructions](docs/M0.md).
+Experimental M1.1 engine on the test branch, not a release. See [M1.1](docs/M11.md) and [M0.3 acceptance](docs/M03.md).

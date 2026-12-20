@@ -156,3 +156,6 @@ mod tests {
         }
     }
 }
+
+// M1 model and GPU planner, independent of the M0 experiments and UI.
+pub mod engine;
