@@ -25,14 +25,13 @@ jobs:
         run: |
           ./target/release/dotstack-m0.exe --help
           ./target/release/dotstack-m02.exe --help
+          ./target/release/dotstack-m03.exe --help
       - name: Stage portable test package
         run: |
           New-Item -ItemType Directory -Path package
-          Copy-Item target/release/dotstack-m02.exe package/dotstack-m02-interop-v4.exe
-          Copy-Item docs/M02.md,run-m02.cmd -Destination package
-          Rename-Item package/run-m02.cmd run-m02-interop-v4.cmd
+          Copy-Item target/release/dotstack-m03.exe,docs/M03.md,run-m03.cmd -Destination package
       - uses: actions/upload-artifact@v4
         with:
-          name: dotstack-m02-interop-v4-${{ github.sha }}-windows-x64
+          name: dotstack-m03-${{ github.sha }}-windows-x64
           path: package/
           if-no-files-found: error
