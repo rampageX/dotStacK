@@ -1,0 +1,41 @@
+name: M2 Windows UI test package
+on:
+  push:
+    branches: ['test/m2-ui']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: M1 regression and M2 planning tests
+        run: |
+          rustup default stable
+          cargo test --locked
+          cargo build --release --locked --bins
+      - name: CUI native bridge
+        run: |
+          cmake -S ui -B ui-build -A x64
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build ui-build --config Release --parallel 4
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Rust + CUI GUI
+        env:
+          DOTSTACK_BUILD_ID: ${{ github.sha }}
+        run: |
+          $env:RUSTFLAGS = '-C target-feature=+crt-static'
+          $env:CUI_LIB_DIR = (Resolve-Path ui-build/lib).Path
+          cargo build --release --locked --features ui --bin dotstack
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Package portable M2 test
+        run: |
+          New-Item -ItemType Directory package
+          Copy-Item target/release/dotstack.exe,target/release/dotstack-m1.exe,run-m2-preview.cmd,run-m13.cmd,run-m13-color.cmd,docs/M2.md,docs/M13.md -Destination package
+          Set-Content -Path package/build-id.txt -Value "${{ github.sha }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dotstack-m2-${{ github.sha }}-windows-x64
+          path: package/
+          if-no-files-found: error

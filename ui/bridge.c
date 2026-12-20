@@ -1,0 +1,183 @@
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <cui/cui.h>
+#include <cui/cui_app.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+typedef struct {
+ uint32_t w,h,count,selected,busy,serial,pw,ph,cap,frame,max_frame,codec,qp,main_slot;
+ int32_t audio_slot; uint32_t fps[2]; uint64_t duration; uint32_t policy,bg[3];
+ uint32_t rects[4][4],crop[4],media[2],fit;
+ int64_t trim[3];uint32_t eof,occupied[4];
+ char status[1024],names[4][512],notes[1024],ff[1024];
+} snapshot;
+extern int32_t stack_snapshot(snapshot*);
+extern int32_t stack_image(uint8_t*,size_t);
+extern int32_t stack_import(uint32_t,const char*);
+extern int32_t stack_action(uint32_t,int64_t,int64_t,int64_t,int64_t);
+extern int32_t stack_path(uint32_t,const char*);
+typedef struct{
+ cui_app *app; snapshot s;
+ uint32_t serial,selected; cui_texture tex;
+ char rect[4][24],crop[4][24],trim[3][24],width[24],height[24],margin[24],gap[24],qp[24],fpsn[24],fpsd[24],duration[24],bg[3][24];
+ int preset,codec,audio,main,fit,eof,policy,swap;
+ float time; cui_rect board; int dragging,axis; uint32_t edge; float mx,my; uint32_t orig[4]; bool first;
+} window;
+static const char *presets[]={"Single","Left / right","Top / bottom","Three columns","Three rows","Left two / right one","Right two / left one","Top two / bottom one","Bottom two / top one","Four grid","Four columns","Four rows"};
+static const char *codecs[]={"HEVC 10-bit","H.264 8-bit","AV1 10-bit"};
+static const char *audio[]={"Mute","A","B","C","D"};
+static const char *slots[]={"A","B","C","D"};
+static const char *fits[]={"Cover - center","Contain - full"};
+static const char *ends[]={"Background","Freeze"};
+static const char *policies[]={"Shortest","Longest"};
+static const char *letters[]={"A","B","C","D"};
+static int64_t num(const char *v){char *end;long long n=strtoll(v,&end,10);return end==v||*end? -1:n;}
+static void number(char *dst,int64_t n){snprintf(dst,24,"%lld",(long long)n);}
+static void fields(window *w){
+ snapshot *s=&w->s;unsigned i=s->selected;
+ for(int j=0;j<4;j++){number(w->rect[j],s->rects[i][j]);number(w->crop[j],s->crop[j]);}
+ for(int j=0;j<3;j++){number(w->trim[j],s->trim[j]);number(w->bg[j],s->bg[j]);}
+ number(w->width,s->w);number(w->height,s->h);number(w->qp,s->qp);number(w->fpsn,s->fps[0]);number(w->fpsd,s->fps[1]);number(w->duration,s->duration);
+ w->fit=s->fit;w->eof=s->eof;w->codec=s->codec;w->main=s->main_slot;w->audio=s->audio_slot+1;w->policy=s->policy;
+}
+static void dialog(window *w,int act){
+ char path[32768]={0};cui_file_dialog_opts opts={0};opts.kind=(act==1||act==3||act==4)?CUI_FILE_SAVE:CUI_FILE_OPEN;
+ opts.title=act==0?"Select patched FFmpeg":act==1?"Save project":act==2?"Open project":act==3?"Export MP4":act==4?"5-second test export":"Import source";
+ if(act==0){opts.filter_name="FFmpeg";opts.filter="exe";}else if(act==1||act==2){opts.filter_name="Project";opts.filter="json";opts.default_name="project.json";}else if(act==3||act==4){opts.filter_name="MP4 video";opts.filter="mp4";opts.default_name=act==3?"output.mp4":"trial.mp4";}
+ if(cui_app_file_dialog(w->app,&opts,path,sizeof(path))){
+  if(act>=3&&act<=4&&strstr(w->s.notes,"inferred only unspecified fields")){
+   if(MessageBoxW((HWND)cui_app_native_window(w->app),L"Source color metadata is missing. Accept the BT.709 / BT.601 assumptions shown in the inspector?",L"Confirm SDR defaults",MB_YESNO|MB_ICONQUESTION)!=IDYES)return;
+  }
+  if(act==5)stack_import(w->s.selected,path);else stack_path(act,path);
+ }
+}
+static cui_rect board_rect(cui_rect r,uint32_t w,uint32_t h){
+ if(!w||!h||r.w<=0||r.h<=0)return (cui_rect){0};float scale=fminf(r.w/(float)w,r.h/(float)h);float bw=w*scale,bh=h*scale;return (cui_rect){r.x+(r.w-bw)/2,r.y+(r.h-bh)/2,bw,bh};
+}
+static void paint(cui_ctx *ui,cui_rect area,void *data){
+ window *w=*(window**)data;snapshot *s=&w->s;cui_rect r=board_rect(area,s->w,s->h);w->board=r;if(r.w<=0)return;
+ cui_draw_rect(ui,r,CUI_CORNERS(0),CUI_RGBA(0x090a0cff));if(w->tex)cui_draw_image(ui,w->tex,r,(cui_rect){0,0,1,1},CUI_CORNERS(0),CUI_RGBA(0xffffffff));
+ for(unsigned i=0;i<s->count;i++){uint32_t *p=s->rects[i];cui_rect box={r.x+r.w*p[0]/s->w,r.y+r.h*p[1]/s->h,r.w*p[2]/s->w,r.h*p[3]/s->h};
+  if(!w->tex||!s->occupied[i])cui_draw_rect(ui,box,CUI_CORNERS(0),s->occupied[i]?CUI_RGBA(0x35475aff):CUI_RGBA(0x23272eff));
+  cui_draw_rect_border(ui,box,CUI_CORNERS(0),CUI_RGBA(0x00000000),i==s->selected?CUI_RGBA(0x74b8ffff):CUI_RGBA(0x9da9b8aa),i==s->selected?2:1);
+  cui_draw_text(ui,CUI_FONT_MEDIUM,15,(cui_vec2){box.x+8,box.y+8},CUI_RGBA(0xffffffff),letters[i],1);
+ }
+}
+static void canvas_input(cui_ctx *ui,window *w,cui_canvas_result result){
+ snapshot *s=&w->s;cui_rect r=w->board;if(r.w<=0||s->busy)return;cui_vec2 m=cui_mouse_pos(ui);float px=(m.x-r.x)*s->w/r.w,py=(m.y-r.y)*s->h/r.h;
+ if(result.hovered&&cui_mouse_clicked(ui,CUI_MOUSE_LEFT)&&px>=0&&py>=0&&px<s->w&&py<s->h){
+  for(unsigned i=0;i<s->count;i++){uint32_t *p=s->rects[i];if(px>=p[0]&&px<p[0]+p[2]&&py>=p[1]&&py<p[1]+p[3]){
+    stack_action(0,i,0,0,0);w->dragging=1;w->mx=px;w->my=py;memcpy(w->orig,p,sizeof(w->orig));w->axis=0;
+    float xt=6*s->w/r.w,yt=6*s->h/r.h;
+    if(p[0]>0&&fabsf(px-p[0])<xt){w->dragging=2;w->edge=p[0];}
+    else if(p[0]+p[2]<s->w&&fabsf(px-p[0]-p[2])<xt){w->dragging=2;w->edge=p[0]+p[2];}
+    else if(p[1]>0&&fabsf(py-p[1])<yt){w->dragging=2;w->edge=p[1];w->axis=1;}
+    else if(p[1]+p[3]<s->h&&fabsf(py-p[1]-p[3])<yt){w->dragging=2;w->edge=p[1]+p[3];w->axis=1;}
+    break;
+  }}
+ }
+ if(w->dragging&&!cui_mouse_down(ui,CUI_MOUSE_LEFT)){
+  int dx=(int)(px-w->mx)/2*2,dy=(int)(py-w->my)/2*2;
+  if(abs(dx)+abs(dy)>2){if(w->dragging==2)stack_action(17,w->edge,(int64_t)w->edge+(w->axis?dy:dx),w->axis,0);else stack_action(4,(int64_t)w->orig[0]+dx,(int64_t)w->orig[1]+dy,w->orig[2],w->orig[3]);}
+  w->dragging=0;
+ }
+}
+static void inputs4(cui_ctx *ui,char a[4][24],const char *id){
+ const char *labels[]={"X","Y","W","H"};cui_push_id(ui,id);
+ cui_row(ui,.width=CUI_FILL,.gap=4){for(int i=0;i<4;i++){cui_push_id_int(ui,i);cui_column(ui,.width=CUI_FILL,.gap=2){cui_text(ui,labels[i],.color=CUI_COLOR_TEXT_SECONDARY);cui_input(ui,"v",a[i],24,.width=CUI_FILL);}cui_pop_id(ui);}}cui_pop_id(ui);
+}
+static void frame(cui_ctx *ui,void *data){
+ window *w=data;snapshot *s=&w->s;if(stack_snapshot(s)!=1)return;
+ if(w->first||w->serial!=s->serial||w->selected!=s->selected){
+  if(w->first||w->serial!=s->serial){if(w->tex)cui_image_destroy(ui,w->tex);w->tex=0;if(s->pw&&s->ph){size_t len=(size_t)s->pw*s->ph*4;uint8_t *p=malloc(len);if(p){if(stack_image(p,len)==1)w->tex=cui_image_create(ui,s->pw,s->ph,p);free(p);}}}
+  fields(w);w->serial=s->serial;w->selected=s->selected;w->first=false;
+ }
+ if(!s->busy){int count=cui_dropped_file_count(ui);for(int i=0;i<count&&i<(int)s->count;i++){unsigned slot=(s->selected+i)%s->count;stack_import(slot,cui_dropped_file(ui,i));}}
+ cui_column(ui,.width=CUI_FILL,.height=CUI_FILL,.pad=12,.gap=8,.bg=CUI_COLOR_BACKGROUND){
+  cui_row(ui,.width=CUI_FILL,.gap=8){
+   cui_text(ui,"dotStacK  /  M2",.font=CUI_FONT_MEDIUM,.width=CUI_FILL,.color=CUI_COLOR_ACCENT);
+   if(cui_button(ui,"Open project",.disabled=s->busy))dialog(w,2);
+   if(cui_button(ui,"Save project",.disabled=s->busy))dialog(w,1);
+   if(cui_button(ui,"FFmpeg",.disabled=s->busy))dialog(w,0);
+   if(cui_button(ui,"Probe NVENC",.disabled=s->busy))stack_action(16,0,0,0,0);
+  }
+  cui_row(ui,.width=CUI_FILL,.gap=8){
+   cui_select(ui,"preset",presets,12,&w->preset,.width=CUI_FILL);
+   cui_input(ui,"margin",w->margin,24,.width=CUI_PX(65),.suffix="Margin");
+   cui_input(ui,"gap",w->gap,24,.width=CUI_PX(65),.suffix="Gap");
+   if(cui_button(ui,"Apply preset",.disabled=s->busy))stack_action(2,w->preset,num(w->margin),num(w->gap),0);
+   cui_input(ui,"canvasW",w->width,24,.width=CUI_PX(65));
+   cui_input(ui,"canvasH",w->height,24,.width=CUI_PX(65));
+   if(cui_button(ui,"Resize",.disabled=s->busy))stack_action(3,num(w->width),num(w->height),0,0);
+   if(cui_button(ui,"Undo",.disabled=s->busy))stack_action(13,0,0,0,0);
+   if(cui_button(ui,"Redo",.disabled=s->busy))stack_action(14,0,0,0,0);
+  }
+  cui_row(ui,.width=CUI_FILL,.height=CUI_FILL,.gap=10){
+   cui_column(ui,.width=CUI_FILL,.height=CUI_FILL,.gap=5){
+    window *ptr=w;cui_canvas_result c=cui_canvas(ui,"composition",CUI_FILL,CUI_FILL,paint,&ptr,sizeof(ptr));canvas_input(ui,w,c);
+    cui_row(ui,.width=CUI_FILL,.gap=4){for(unsigned i=0;i<s->count;i++){cui_push_id_int(ui,i);if(cui_button(ui,letters[i],.variant=s->selected==i?CUI_BUTTON_PRIMARY:CUI_BUTTON_SECONDARY,.disabled=s->busy))stack_action(0,i,0,0,0);cui_text(ui,s->occupied[i]?"Loaded":"Empty",.color=CUI_COLOR_TEXT_SECONDARY);cui_pop_id(ui);}}
+    cui_slider(ui,"Frame",&w->time,0,(float)(s->max_frame?s->max_frame:1),.step=1,.show_value=true,.width=CUI_FILL,.disabled=s->busy);
+    if(w->time>s->max_frame)w->time=(float)s->max_frame;
+    cui_row(ui,.width=CUI_FILL,.gap=6){
+     if(cui_button(ui,"GPU preview",.variant=CUI_BUTTON_PRIMARY,.disabled=s->busy))stack_action(11,(int64_t)w->time,0,0,0);
+     if(cui_button(ui,"Previous",.disabled=s->busy)){if(w->time>0)w->time--;stack_action(11,(int64_t)w->time,0,0,0);}
+     if(cui_button(ui,"Next",.disabled=s->busy)){if(w->time<s->max_frame)w->time++;stack_action(11,(int64_t)w->time,0,0,0);}
+     cui_text(ui,w->tex?"GPU composite / bounded display readback":"Layout view / no current preview",.width=CUI_FILL,.color=CUI_COLOR_TEXT_SECONDARY);
+    }
+   }
+   cui_scroll(ui,.id="inspector",.width=CUI_PX(320),.height=CUI_FILL){
+    cui_column(ui,.width=CUI_FILL,.gap=7,.pad=8,.bg=CUI_COLOR_SURFACE_RAISED){
+     cui_text(ui,"Selected source",.font=CUI_FONT_MEDIUM,.color=CUI_COLOR_ACCENT);
+     cui_text(ui,s->occupied[s->selected]?s->names[s->selected]:"Drop a file here or select Import",.width=CUI_FILL);
+     cui_row(ui,.width=CUI_FILL,.gap=5){
+      if(cui_button(ui,"Import / replace",.disabled=s->busy))dialog(w,5);
+      if(cui_button(ui,"Clear",.disabled=s->busy))stack_action(1,0,0,0,0);
+     }
+     cui_row(ui,.width=CUI_FILL,.gap=4){cui_select(ui,"swap",slots,4,&w->swap,.width=CUI_FILL);if(cui_button(ui,"Swap source",.disabled=s->busy))stack_action(15,w->swap,0,0,0);}
+     cui_text(ui,"Layout rectangle (even pixels)",.font=CUI_FONT_MEDIUM);
+     inputs4(ui,w->rect,"rect");
+     if(cui_button(ui,"Apply rectangle",.disabled=s->busy))stack_action(4,num(w->rect[0]),num(w->rect[1]),num(w->rect[2]),num(w->rect[3]));
+     cui_text(ui,"Source crop (upright square pixels)",.font=CUI_FONT_MEDIUM);
+     inputs4(ui,w->crop,"crop");
+     if(cui_button(ui,"Apply crop",.disabled=s->busy||!s->occupied[s->selected]))stack_action(5,num(w->crop[0]),num(w->crop[1]),num(w->crop[2]),num(w->crop[3]));
+     cui_select(ui,"fit",fits,2,&w->fit,.width=CUI_FILL);
+     if(cui_button(ui,"Reset crop / apply fit",.disabled=s->busy))stack_action(6,w->fit,0,0,0);
+     cui_text(ui,"Time (ms; out 0 = source end)",.font=CUI_FONT_MEDIUM);
+     cui_row(ui,.width=CUI_FILL,.gap=4){cui_input(ui,"in",w->trim[0],24,.width=CUI_FILL,.suffix="In");cui_input(ui,"out",w->trim[1],24,.width=CUI_FILL,.suffix="Out");cui_input(ui,"offset",w->trim[2],24,.width=CUI_FILL,.suffix="Shift");}
+     cui_select(ui,"end",ends,2,&w->eof,.width=CUI_FILL);
+     if(cui_button(ui,"Apply time",.disabled=s->busy))stack_action(7,num(w->trim[0]),num(w->trim[1]),num(w->trim[2]),w->eof);
+     cui_text(ui,"Output",.font=CUI_FONT_MEDIUM,.color=CUI_COLOR_ACCENT);
+     cui_select(ui,"codec",codecs,3,&w->codec,.width=CUI_FILL);
+     char caps[96];snprintf(caps,sizeof(caps),"NVENC  HEVC %s  H264 %s  AV1 %s",s->cap&1?"OK":"--",s->cap&2?"OK":"--",s->cap&4?"OK":"--");cui_text(ui,caps,.width=CUI_FILL,.color=CUI_COLOR_TEXT_SECONDARY);
+     cui_input(ui,"qp",w->qp,24,.width=CUI_FILL,.suffix="QP");
+     cui_row(ui,.width=CUI_FILL,.gap=5){cui_select(ui,"audio",audio,5,&w->audio,.width=CUI_FILL);cui_select(ui,"main",slots,s->count,&w->main,.width=CUI_FILL);}
+     if(cui_button(ui,"Apply codec / audio / main",.disabled=s->busy))stack_action(8,w->codec,num(w->qp),w->audio-1,w->main);
+     cui_text(ui,"CFR (0 = main) / duration ms (0 = auto)");
+     cui_row(ui,.width=CUI_FILL,.gap=4){cui_input(ui,"fpsn",w->fpsn,24,.width=CUI_FILL);cui_input(ui,"fpsd",w->fpsd,24,.width=CUI_FILL);cui_input(ui,"duration",w->duration,24,.width=CUI_FILL);}
+     cui_select(ui,"duration policy",policies,2,&w->policy,.width=CUI_FILL);
+     if(cui_button(ui,"Apply timing",.disabled=s->busy))stack_action(9,num(w->fpsn),num(w->fpsd),num(w->duration),w->policy);
+     cui_row(ui,.width=CUI_FILL,.gap=4){cui_input(ui,"R",w->bg[0],24,.width=CUI_FILL,.suffix="R");cui_input(ui,"G",w->bg[1],24,.width=CUI_FILL,.suffix="G");cui_input(ui,"B",w->bg[2],24,.width=CUI_FILL,.suffix="B");}
+     if(cui_button(ui,"Apply background",.disabled=s->busy))stack_action(10,num(w->bg[0]),num(w->bg[1]),num(w->bg[2]),0);
+     cui_text(ui,s->notes,.width=CUI_FILL,.color=CUI_COLOR_TEXT_SECONDARY);
+    }
+   }
+  }
+  cui_text(ui,s->status,.width=CUI_FILL,.color=CUI_COLOR_TEXT_SECONDARY);
+  cui_row(ui,.width=CUI_FILL,.gap=8){
+   cui_text(ui,"SDR BT.709  |  GPU First",.width=CUI_FILL);
+   if(cui_button(ui,"Cancel",.disabled=!s->busy))stack_action(12,0,0,0,0);
+   if(cui_button(ui,"Test export 5s",.disabled=s->busy||!s->cap))dialog(w,4);
+   if(cui_button(ui,"Export MP4",.variant=CUI_BUTTON_PRIMARY,.disabled=s->busy||!s->cap))dialog(w,3);
+  }
+ }
+}
+int stack_cui_run(void){
+ window w={0};w.first=true;w.preset=1;strcpy(w.margin,"0");strcpy(w.gap,"0");
+ cui_app_desc d={.title="dotStacK - M2 UI test",.width=1180,.height=760,.min_width=950,.min_height=600,.theme=CUI_THEME_DARK,.renderer=CUI_RENDERER_OPENGL,.continuous=true};
+ w.app=cui_app_create(&d);if(!w.app)return 1;
+ while(cui_app_frame(w.app)){frame(cui_app_ui(w.app),&w);cui_end_frame(cui_app_ui(w.app));}
+ if(w.tex)cui_image_destroy(cui_app_ui(w.app),w.tex);cui_app_destroy(w.app);return 0;
+}
