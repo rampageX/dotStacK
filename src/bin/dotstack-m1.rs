@@ -176,18 +176,6 @@ fn normalization_tests(ff:&Path,fp:&Path,root:&Path,dir:&Path,ramp:&Path,summary
     let slots_gap=rects_gap.iter().enumerate().map(|(i,&r)|slot(i,r,Fit::Cover)).collect();
     let p=project(vec![combo,sar,Source{path:ramp.to_path_buf(),kind:MediaKind::Video}],slots_gap,Encoder::Av1);
     cases.push(("preset-gap-rotation-sar-av1",p,false));
-    let mut sources=Vec::new();
-    for (name,matrix,prim,trc,range) in [("ntsc","smpte170m","smpte170m","smpte170m","tv"),("pal","bt470bg","bt470bg","smpte170m","tv"),("untagged","unknown","unknown","unknown","tv"),("full-range","bt709","bt709","bt709","pc")]{
-        let path=dir.join(format!("{name}.mp4"));
-        let settings=format!("lossless=1:pools=2:frame-threads=2:colorprim={}:transfer={}:colormatrix={}:range={}",if prim=="unknown"{"undef"}else{prim},if trc=="unknown"{"undef"}else{trc},if matrix=="unknown"{"undef"}else{matrix},if range=="pc"{"full"}else{"limited"});
-        let filter=if matrix=="unknown"{"trim=end_frame=1,loop=loop=59:size=1:start=0,settb=1/30,setpts=N".to_string()}else{format!("setparams=colorspace={matrix}:color_primaries={prim}:color_trc={trc}:range={},trim=end_frame=1,loop=loop=59:size=1:start=0,settb=1/30,setpts=N",if range=="pc"{"full"}else{"limited"})};
-        fixture(ff,&path,"nullsrc=s=720x480:r=30,format=yuv420p10le,geq=lum=440:cb=320:cr=720",&["-vf",&filter,"-frames:v","60","-c:v","libx265","-preset","ultrafast","-x265-params",&settings,"-pix_fmt","yuv420p10le","-color_range",range,"-colorspace",matrix,"-color_primaries",prim,"-color_trc",trc])?;
-        let src=Source{path,kind:MediaKind::Video};let info=probe_media(fp,&src)?;
-        if matrix!="unknown"&&(info.colorspace!=matrix||info.primaries!=prim||info.transfer!=trc||info.range!=range){return Err(format!("color fixture {name} tags mismatch: {info:?}").into())}
-        sources.push(src);
-    }
-    let slots=rects.iter().enumerate().map(|(i,&r)|slot(i,r,Fit::Cover)).collect();
-    let p=project(sources,slots,Encoder::Hevc);cases.push(("sdr-color-range",p,true));
     for (name,p,color) in cases{
         let report=root.join(name);fs::create_dir(&report)?;
         fs::write(report.join("project.json"),serde_json::to_vec_pretty(&p)?)?;
@@ -196,7 +184,40 @@ fn normalization_tests(ff:&Path,fp:&Path,root:&Path,dir:&Path,ramp:&Path,summary
         let line=match r{Ok(fps)=>format!("{name}: PASS {fps:.2} FPS"),Err(e)=>{pass=false;format!("{name}: FAIL {e}")}};
         println!("{line}");summary.push_str(&format!("{line}\n"));fs::write(root.join("summary.txt"),&summary)?;
     }
+    pass &= color_test(ff,fp,root,dir,summary)?;
     Ok(pass)
+}
+fn color_test(ff:&Path,fp:&Path,root:&Path,dir:&Path,summary:&mut String)->R<bool>{
+    let rects=preset_layout(Preset::Grid4,1920,1080,0,0)?;
+    let mut sources=Vec::new();
+    for (name,matrix,prim,trc,range) in [("ntsc","smpte170m","smpte170m","smpte170m","tv"),("pal","bt470bg","bt470bg","smpte170m","tv"),("untagged","unknown","unknown","unknown","tv"),("full-range","bt709","bt709","bt709","pc")]{
+        let path=dir.join(format!("{name}.mp4"));
+        let settings=if matrix=="unknown"{"lossless=1:pools=2:frame-threads=2".to_string()}else{format!("lossless=1:pools=2:frame-threads=2:colorprim={prim}:transfer={trc}:colormatrix={matrix}:range={}",if range=="pc"{"full"}else{"limited"})};
+        let filter=if matrix=="unknown"{"trim=end_frame=1,loop=loop=59:size=1:start=0,settb=1/30,setpts=N".to_string()}else{format!("setparams=colorspace={matrix}:color_primaries={prim}:color_trc={trc}:range={},trim=end_frame=1,loop=loop=59:size=1:start=0,settb=1/30,setpts=N",if range=="pc"{"full"}else{"limited"})};
+        let mut tail=vec!["-vf",&filter,"-frames:v","60","-c:v","libx265","-preset","ultrafast","-x265-params",&settings,"-pix_fmt","yuv420p10le","-color_range",range,"-colorspace",matrix,"-color_primaries",prim,"-color_trc",trc];
+        if matrix=="unknown"{tail.extend(["-bsf:v","hevc_metadata=colour_primaries=2:transfer_characteristics=2:matrix_coefficients=2"]);}
+        fixture(ff,&path,"nullsrc=s=720x480:r=30,format=yuv420p10le,geq=lum=440:cb=320:cr=720",&tail)?;
+        let src=Source{path,kind:MediaKind::Video};let info=probe_media(fp,&src)?;
+        if matrix!="unknown"&&(info.colorspace!=matrix||info.primaries!=prim||info.transfer!=trc||info.range!=range){return Err(format!("color fixture {name} tags mismatch: {info:?}").into())}
+        fs::write(dir.join(format!("{name}-probe.json")),serde_json::to_vec_pretty(&info)?)?;
+        if matrix=="unknown"&&[&info.colorspace,&info.primaries,&info.transfer].iter().any(|v|!matches!(v.as_str(),""|"unknown"|"unspecified"|"N/A")){return Err(format!("untagged fixture unexpectedly tagged: {info:?}").into())}
+        sources.push(src);
+    }
+    let slots=rects.iter().enumerate().map(|(i,&r)|slot(i,r,Fit::Cover)).collect();
+    let p=project(sources,slots,Encoder::Hevc);
+    let name="sdr-color-range";
+    let report=root.join(name);fs::create_dir(&report)?;
+    fs::write(report.join("project.json"),serde_json::to_vec_pretty(&p)?)?;
+    let target=report.join("output.mp4");
+    let r=render(ff,fp,&p,&target,&report).and_then(|fps|{normalize_pixels(ff,fp,&target,&p,&report,true)?;Ok(fps)});
+    let (line,pass)=match r{Ok(fps)=>(format!("{name}: PASS {fps:.2} FPS"),true),Err(e)=>(format!("{name}: FAIL {e}"),false)};
+    println!("{line}");summary.push_str(&format!("{line}\n"));fs::write(root.join("summary.txt"),&summary)?;
+    Ok(pass)
+}
+fn selftest_color(ff:&Path,fp:&Path,root:&Path)->R<bool>{
+    let dir=env::current_dir()?.join(root).join("fixtures");fs::create_dir(&dir)?;
+    let mut summary=format!("M1.3 color retry build={}\n",option_env!("DOTSTACK_BUILD_ID").unwrap_or("local"));
+    color_test(ff,fp,root,&dir,&mut summary)
 }
 fn selftest(ff:&Path,fp:&Path,root:&Path)->R<bool>{
     let dir=env::current_dir()?.join(root).join("fixtures");fs::create_dir(&dir)?;
@@ -252,17 +273,17 @@ fn zip(out:&Path)->R<PathBuf>{
     let status=if cfg!(windows){Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-Command","$ErrorActionPreference='Stop'; Compress-Archive -LiteralPath $env:DOTSTACK_REPORT_STAGE -DestinationPath $env:DOTSTACK_REPORT_ZIP"]).env("DOTSTACK_REPORT_STAGE",&stage).env("DOTSTACK_REPORT_ZIP",&zip).status()?}else{Command::new("zip").arg("-qr").arg(&zip).arg(".").current_dir(&stage).status()?};
     if !status.success()||!zip.is_file(){return Err("ZIP failed; local results retained".into())}fs::remove_dir_all(stage)?;Ok(zip)
 }
-fn usage(){println!("dotstack-m1 selftest | plan PROJECT.json | render PROJECT.json OUTPUT.mp4\n  --ffmpeg PATH --ffprobe PATH\nM1.3 SDR, no UI. Plan performs probe only; render protects inputs/existing outputs.")}
+fn usage(){println!("dotstack-m1 selftest | selftest-color | plan PROJECT.json | render PROJECT.json OUTPUT.mp4\n  --ffmpeg PATH --ffprobe PATH\nM1.3 SDR, no UI. Plan performs probe only; render protects inputs/existing outputs.")}
 fn run()->R<bool>{
     let mut it=env::args().skip(1);let mode=it.next().unwrap_or("--help".into());
     if mode=="--help"{usage();return Ok(true)}
-    let p=match mode.as_str(){"selftest"=>None,"plan"|"render"=>Some(PathBuf::from(it.next().ok_or("missing project")?)),_=>return Err("unknown mode".into())};
+    let p=match mode.as_str(){"selftest"|"selftest-color"=>None,"plan"|"render"=>Some(PathBuf::from(it.next().ok_or("missing project")?)),_=>return Err("unknown mode".into())};
     let out=if mode=="render"{Some(PathBuf::from(it.next().ok_or("missing output")?))}else{None};
     let mut ff=PathBuf::from("ffmpeg");let mut fp=PathBuf::from("ffprobe");
     while let Some(k)=it.next(){match k.as_str(){"--ffmpeg"=>ff=it.next().ok_or("missing ffmpeg path")?.into(),"--ffprobe"=>fp=it.next().ok_or("missing ffprobe path")?.into(),_=>return Err(format!("unknown option {k}").into())}}
     if mode=="plan"{let p=load(&p.unwrap())?;let plan=prepare(&p,&fp,Path::new("output.unverified.mp4"))?;println!("{}",serde_json::to_string_pretty(&plan)?);return Ok(true)}
     let root=PathBuf::from(format!("m13-results-{}-{}",option_env!("DOTSTACK_BUILD_ID").unwrap_or("local"),stamp()?));fs::create_dir(&root)?;
-    let result=if let (Some(project),Some(out))=(p,out){load(&project).and_then(|p|render(&ff,&fp,&p,&out,&root)).map(|fps|{println!("PASS {fps:.2} FPS");true})}else{selftest(&ff,&fp,&root)};
+    let result=if let (Some(project),Some(out))=(p,out){load(&project).and_then(|p|render(&ff,&fp,&p,&out,&root)).map(|fps|{println!("PASS {fps:.2} FPS");true})}else if mode=="selftest-color"{selftest_color(&ff,&fp,&root)}else{selftest(&ff,&fp,&root)};
     if let Err(e)=&result{fs::write(root.join("error.txt"),format!("{e}\n"))?}
     println!("REPORT ZIP: {}",zip(&root)?.display());result
 }
