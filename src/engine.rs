@@ -1,4 +1,4 @@
-//! M1.1: shared project model, SDR geometry/timeline resolution and GPU export planning.
+//! M1.3: shared project model, SDR geometry/timeline resolution and GPU export planning.
 //! Unsupported behaviors are rejected rather than silently approximated/falling back.
 use serde::{Deserialize,Serialize};
 use std::{path::{Path,PathBuf},process::Command};
@@ -85,7 +85,7 @@ pub struct MediaInfo {
     pub audio_start_ms:Option<i64>,pub video_start_ms:i64,
 }
 #[derive(Clone,Debug,Serialize)]
-pub struct ResolvedSlot {pub source:usize,pub crop:PixelRect,pub rect:PixelRect,pub in_ms:u64,pub end_ms:Option<u64>,pub offset_ms:i64,pub assume_bt709:bool,pub start_frame:u32,pub skip_frames:u32,pub end_frame:Option<u32>,pub end_policy:EndPolicy}
+pub struct ResolvedSlot {pub source:usize,pub display_width:u32,pub display_height:u32,pub rotate_clockwise:u32,pub color_defaults:String,pub crop:PixelRect,pub rect:PixelRect,pub in_ms:u64,pub end_ms:Option<u64>,pub offset_ms:i64,pub start_frame:u32,pub skip_frames:u32,pub end_frame:Option<u32>,pub end_policy:EndPolicy}
 #[derive(Clone,Debug,Serialize)]
 pub struct Plan {pub width:u32,pub height:u32,pub fps:Rate,pub frames:u32,pub audio:bool,pub depth:u8,pub slots:Vec<ResolvedSlot>,pub notes:Vec<String>,pub graph:String,pub argv:Vec<String>}
 /// Centered crop using exact even integer ratio when feasible; otherwise nearest even crop.
@@ -98,6 +98,80 @@ fn cover(r:PixelRect,d:PixelRect)->PixelRect{
     PixelRect::new(r.x+(r.w-w)/4*2,r.y+(r.h-h)/4*2,w,h)
 }
 fn unknown(s:&str)->bool{matches!(s,""|"unknown"|"unspecified"|"N/A")}
+/// Square-pixel, upright source dimensions used by both the editor and export.
+pub fn display_geometry(m:&MediaInfo)->Result<(u32,u32,u32)>{
+    if m.width<2||m.height<2||m.width%2!=0||m.height%2!=0{return Err("unsupported odd or empty coded geometry".into())}
+    let (n,d)=match m.sar.as_str(){
+        ""|"N/A"|"0:1"|"1:1"=>(1u64,1u64),
+        v=>{let (n,d)=v.split_once(':').ok_or("invalid SAR")?;
+            (n.parse::<u64>().map_err(|_|"invalid SAR")?,d.parse::<u64>().map_err(|_|"invalid SAR")?)}
+    };
+    if n==0||d==0||n>u32::MAX as u64||d>u32::MAX as u64{return Err("invalid SAR".into())}
+    let width=((u128::from(m.width)*u128::from(n)+u128::from(d))/(2*u128::from(d)))*2;
+    if !(2..=8192).contains(&width)||m.height>8192{return Err("normalized geometry exceeds 8192 or is too small".into())}
+    let rotation=(360-m.rotation.rem_euclid(360))%360;
+    match rotation{0|180=>Ok((width as u32,m.height,rotation as u32)),90|270=>Ok((m.height,width as u32,rotation as u32)),_=>Err("only orthogonal display rotation is supported".into())}
+}
+/// Reject reflected, perspective, scaled and arbitrary-angle display matrices.
+fn check_matrix(s:&str)->Result<()>{
+    let rows=s.lines().filter_map(|l|l.split_once(':').map(|(_,v)|v))
+        .flat_map(|v|v.split_whitespace()).map(str::parse::<i64>).collect::<std::result::Result<Vec<_>,_>>().map_err(|_|"invalid display matrix")?;
+    if rows.len()!=9{return Err("invalid display matrix".into())}
+    let (a,b,c,d)=(rows[0],rows[1],rows[3],rows[4]);
+    let unit=65536i64;
+    if [a,b,c,d].iter().any(|v|![-unit,0,unit].contains(v))||a*a+b*b!=unit*unit||c*c+d*d!=unit*unit||a*d-b*c!=unit*unit||rows[2]!=0||rows[5]!=0||rows[8]!=1073741824{
+        return Err("reflected, scaled or non-orthogonal display matrix is unsupported".into())
+    }
+    Ok(())
+}
+fn color_defaults(m:&MediaInfo)->Result<String>{
+    if matches!(m.transfer.as_str(),"smpte2084"|"arib-std-b67"){return Err("HDR is not supported in v1 SDR export".into())}
+    let hd=m.height>=720||m.width>=1280;
+    let fallback=if hd{"bt709"}else if m.height<=480{"smpte170m"}else{"bt470bg"};
+    let family=if !unknown(&m.colorspace){m.colorspace.as_str()}else if !unknown(&m.primaries){m.primaries.as_str()}else{fallback};
+    let mut defaults=Vec::new();
+    for (key,val,default) in [
+        ("colorspace",m.colorspace.as_str(),family),
+        ("color_primaries",m.primaries.as_str(),family),
+        ("color_trc",m.transfer.as_str(),if family=="bt709"{"bt709"}else{"smpte170m"}),
+    ]{
+        if unknown(val){defaults.push(format!("{key}={default}"))}
+        else if !matches!(val,"bt709"|"smpte170m"|"bt470bg"|"gamma28"){return Err(format!("unvalidated SDR {key}: {val}"))}
+    }
+    if !matches!(family,"bt709"|"smpte170m"|"bt470bg"){return Err(format!("unvalidated SDR color family: {family}"))}
+    if unknown(&m.range){defaults.push("range=limited".into())}
+    else if !matches!(m.range.as_str(),"tv"|"pc"){return Err(format!("unvalidated range: {}",m.range))}
+    Ok(defaults.join(":"))
+}
+/// Preset geometry only; editing remains free-rectangle. The canvas color fills gaps and margins.
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum Preset {Single,Horizontal2,Vertical2,Horizontal3,Vertical3,LeftTwo,RightTwo,TopTwo,BottomTwo,Grid4,Horizontal4,Vertical4}
+pub fn preset_layout(p:Preset,w:u32,h:u32,margin:u32,gap:u32)->Result<Vec<PixelRect>>{
+    if [w,h,margin,gap].iter().any(|v|v%2!=0)||w>8192||h>8192{return Err("preset canvas, margin and gap must be even and within bounds".into())}
+    let (cols,rows,cells):(u32,u32,&[(u32,u32,u32,u32)])=match p{
+        Preset::Single=>(1,1,&[(0,0,1,1)]),
+        Preset::Horizontal2=>(2,1,&[(0,0,1,1),(1,0,1,1)]),
+        Preset::Vertical2=>(1,2,&[(0,0,1,1),(0,1,1,1)]),
+        Preset::Horizontal3=>(3,1,&[(0,0,1,1),(1,0,1,1),(2,0,1,1)]),
+        Preset::Vertical3=>(1,3,&[(0,0,1,1),(0,1,1,1),(0,2,1,1)]),
+        Preset::LeftTwo=>(2,2,&[(0,0,1,1),(0,1,1,1),(1,0,1,2)]),
+        Preset::RightTwo=>(2,2,&[(0,0,1,2),(1,0,1,1),(1,1,1,1)]),
+        Preset::TopTwo=>(2,2,&[(0,0,1,1),(1,0,1,1),(0,1,2,1)]),
+        Preset::BottomTwo=>(2,2,&[(0,0,2,1),(0,1,1,1),(1,1,1,1)]),
+        Preset::Grid4=>(2,2,&[(0,0,1,1),(1,0,1,1),(0,1,1,1),(1,1,1,1)]),
+        Preset::Horizontal4=>(4,1,&[(0,0,1,1),(1,0,1,1),(2,0,1,1),(3,0,1,1)]),
+        Preset::Vertical4=>(1,4,&[(0,0,1,1),(0,1,1,1),(0,2,1,1),(0,3,1,1)]),
+    };
+    let axis=|size:u32,n:u32|->Result<Vec<(u32,u32)>>{
+        let usable=size.checked_sub(margin.checked_mul(2).ok_or("margin overflow")?).and_then(|v|v.checked_sub(gap.checked_mul(n-1)?)).ok_or("spacing exceeds canvas")?;
+        if usable<2*n{return Err("preset cells too small".into())}
+        Ok((0..n).map(|i| (margin+i*gap+2*((usable/2)*i/n),margin+i*gap+2*((usable/2)*(i+1)/n))).collect())
+    };
+    let x=axis(w,cols)?;let y=axis(h,rows)?;
+    Ok(cells.iter().map(|&(c,r,cw,rh)|{let (x0,y0)=(x[c as usize].0,y[r as usize].0);PixelRect::new(x0,y0,x[(c+cw-1) as usize].1-x0,y[(r+rh-1) as usize].1-y0)}).collect())
+}
+
 impl Project {
     pub fn validate_layout(&self)->Result<()>{
         let e=&self.export;
@@ -121,24 +195,15 @@ impl Project {
         let mut slots=Vec::new();let mut notes=Vec::new();let mut ends=Vec::<u32>::new();
         for (i,s) in self.slots.iter().enumerate(){
             let m=&info[s.source];let k=self.sources[s.source].kind;
-            if m.width<2||m.height<2||m.width%2!=0||m.height%2!=0||m.rotation!=0||!matches!(m.sar.as_str(),"1:1"|"N/A"|""|"0:1")||m.attached_picture||(m.alpha&&k!=MediaKind::Gif){
-                return Err(format!("slot {i}: unsupported media geometry, rotation, SAR, attached picture or alpha"))
-            }
+            if m.attached_picture||(m.alpha&&k!=MediaKind::Gif){return Err(format!("slot {i}: unsupported attached picture or alpha"))}
+            let (dw,dh,rotation)=display_geometry(m).map_err(|e|format!("slot {i}: {e}"))?;
             if matches!(m.transfer.as_str(),"smpte2084"|"arib-std-b67"){return Err(format!("slot {i}: HDR is not supported in v1 SDR export"))}
-            if k==MediaKind::Video&&!matches!(m.transfer.as_str(),"bt709"|"unknown"|"unspecified"|"N/A"|""){
-                return Err(format!("slot {i}: unvalidated source transfer {}",m.transfer))
-            }
-            if k==MediaKind::Video && ((!unknown(&m.colorspace)&&m.colorspace!="bt709")||(!unknown(&m.primaries)&&m.primaries!="bt709")){
-                return Err(format!("slot {i}: non-BT.709 color conversion not yet validated"))
-            }
-            let assume=k==MediaKind::Video&&(unknown(&m.transfer)||unknown(&m.colorspace)||unknown(&m.primaries)||unknown(&m.range));
-            if assume {
-                if m.height<720&&m.width<1280{return Err(format!("slot {i}: untagged SD; explicit color policy required in later milestone"))}
-                notes.push(format!("slot {i}: missing HD color metadata; assume BT.709 limited only for unspecified fields"))
-            }
+            let defaults=if k==MediaKind::Video{color_defaults(m).map_err(|e|format!("slot {i}: {e}"))?}else{String::new()};
+            if !defaults.is_empty(){notes.push(format!("slot {i}: missing color metadata; inferred only unspecified fields: {defaults}; UI must surface assumption"))}
+            if dw!=m.width||dh!=m.height||rotation!=0{notes.push(format!("slot {i}: GPU normalize {}x{} SAR {} to {dw}x{dh}, clockwise rotation {rotation}",m.width,m.height,m.sar))}
             if k==MediaKind::Gif {notes.push(format!("slot {i}: GIF is treated as opaque; alpha composition is not supported"));}
-            let r=s.crop.unwrap_or(PixelRect::new(0,0,m.width,m.height));
-            if !r.fits(m.width,m.height){return Err(format!("slot {i}: invalid crop"))}
+            let r=s.crop.unwrap_or(PixelRect::new(0,0,dw,dh));
+            if !r.fits(dw,dh){return Err(format!("slot {i}: invalid crop in upright square-pixel coordinates"))}
             let crop=if s.fit==Fit::Cover{cover(r,s.rect)}else{r};
             if crop.w as u64*s.rect.h as u64!=crop.h as u64*s.rect.w as u64 && s.fit==Fit::Cover{
                 notes.push(format!("slot {i}: even-grid crop rounded; contain fit preserves aspect"))
@@ -161,7 +226,7 @@ impl Project {
                 let stop=start.checked_add(remain).ok_or("timeline overflow")?;
                 ends.push(stop);Some(stop)
             }else{None};
-            slots.push(ResolvedSlot{source:s.source,crop,rect:s.rect,in_ms:s.in_ms,end_ms:end,offset_ms:s.offset_ms,assume_bt709:assume,start_frame:start,skip_frames:skip,end_frame,end_policy:s.end_policy});
+            slots.push(ResolvedSlot{source:s.source,display_width:dw,display_height:dh,rotate_clockwise:rotation,color_defaults:defaults,crop,rect:s.rect,in_ms:s.in_ms,end_ms:end,offset_ms:s.offset_ms,start_frame:start,skip_frames:skip,end_frame,end_policy:s.end_policy});
         }
         let frames=if let Some(ms)=e.duration_ms{fps.frames(ms)?}else{
             match e.duration_policy{DurationPolicy::Shortest=>ends.iter().min(),DurationPolicy::Longest=>ends.iter().max()}.copied().ok_or("explicit duration required for all still/GIF")?
@@ -184,12 +249,11 @@ impl Project {
                 MediaKind::Still=>extend(&mut argv,&["-framerate",&rate]),
                 MediaKind::Gif=>extend(&mut argv,&["-stream_loop","-1","-ignore_loop","1"]),
             }
+            if s.rotate_clockwise!=0{extend(&mut argv,&["-display_rotation","0"])}
             extend(&mut argv,&["-i",src.path.to_str().ok_or("non-Unicode source path")?]);
             let pre=match src.kind{
                 MediaKind::Video=>{
-                    let setparams=if s.assume_bt709{
-                        format!(",setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range={}",if m.range=="pc"{"full"}else{"limited"})
-                    }else{String::new()};
+                    let setparams=if s.color_defaults.is_empty(){String::new()}else{format!(",setparams={}",s.color_defaults)};
                     format!("setpts=PTS-STARTPTS,trim=start={:.3}:end={:.3},setpts=PTS-STARTPTS,fps={rate}{setparams}",s.in_ms as f64/1000.,s.end_ms.unwrap() as f64/1000.)
                 },
                 MediaKind::Still=>format!("format=p010le,hwupload,loop=loop=-1:size=1:start=0,settb={}/{},setpts=N",fps.den,fps.num),
@@ -209,7 +273,12 @@ impl Project {
                     pre.push_str(&format!(",tpad=start={}:start_mode=clone:stop={tail}:stop_mode=clone",s.start_frame));
                 }
             }
-            g.push(format!("[{i}:v:0]{pre},hwupload=derive_device=vulkan[s{i}]"));
+            pre.push_str(",hwupload=derive_device=vulkan");
+            if s.rotate_clockwise!=0||s.display_width!=m.width||s.display_height!=m.height||!matches!(m.sar.as_str(),"1:1"|"N/A"|""|"0:1"){
+                // An explicit single-input GPU pass resolves display geometry before the shared pixel crop.
+                pre.push_str(&format!(",sidedata=mode=delete:type=DISPLAYMATRIX,libplacebo=inherit_device=1:w={}:h={}:rotate={}:sar=1/1:fit_mode=fill:format=p010le:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv",s.display_width,s.display_height,s.rotate_clockwise));
+            }
+            g.push(format!("[{i}:v:0]{pre}[s{i}]"));
         }
         let [r,gg,b]=e.background;
         let anchor=usize::from(temporal);
@@ -234,7 +303,7 @@ impl Project {
             else{xs.push(format!("if({},ow+pw,{} )*eq(idx,{idx})",hide.join("+"),s.rect.x))}
         }
         let labels=format!("{}{}",if temporal{"[bg]"}else{""},(0..slots.len()).map(|i|format!("[s{i}]")).collect::<String>());
-        let fps_opt=if temporal{format!(":fps={rate}:sar=1/1")}else{String::new()};
+        let fps_opt=if temporal{format!(":fps={rate}:sar=1/1")}else{":sar=1/1".to_string()};
         g.push(format!("{labels}libplacebo=inputs={}:inherit_device=1:w={}:h={}{fps_opt}:crop_x='{}':crop_y='{}':crop_w='{}':crop_h='{}':pos_x='{}':pos_y='{}':pos_w='{}':pos_h='{}':fit_mode=contain:fillcolor=0x{r:02x}{gg:02x}{b:02x}:format={pix}:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv,hwupload=derive_device=cuda[v]",slots.len()+anchor,e.width,e.height,expr(|s|s.crop.x,0),expr(|s|s.crop.y,0),expr(|s|s.crop.w,2),expr(|s|s.crop.h,2),xs.join("+"),expr(|s|s.rect.y,0),expr(|s|s.rect.w,e.width),expr(|s|s.rect.h,e.height)));
         if let Some(i)=e.audio_slot{
             let s=&slots[i];let m=&info[s.source];
@@ -272,7 +341,11 @@ pub fn probe_media(ffprobe:&Path,src:&Source)->Result<MediaInfo>{
     let num=|k:&str|s[k].as_u64().and_then(|v|u32::try_from(v).ok()).unwrap_or(0);
     let strval=|k:&str|s[k].as_str().unwrap_or("").to_string();
     let duration=s["duration"].as_str().or(v["format"]["duration"].as_str()).and_then(|d|d.parse::<f64>().ok()).filter(|d|d.is_finite()&&*d>0.&&*d<1e9).map(|d|(d*1000.).floor() as u64);
-    let rotation=s["side_data_list"].as_array().and_then(|a|a.iter().find_map(|v|v["rotation"].as_f64())).or_else(||s["tags"]["rotate"].as_str().and_then(|s|s.parse().ok())).unwrap_or(0.).round() as i32;
+    let matrix=s["side_data_list"].as_array().and_then(|a|a.iter().find(|v|v["side_data_type"].as_str()==Some("Display Matrix")));
+    if let Some(m)=matrix{check_matrix(m["displaymatrix"].as_str().ok_or("display matrix missing")?)?;}
+    let rotation=matrix.and_then(|v|v["rotation"].as_f64()).or_else(||s["tags"]["rotate"].as_str().and_then(|s|s.parse().ok())).unwrap_or(0.);
+    if !rotation.is_finite()||rotation.abs()>360.||rotation.fract()!=0.{return Err("invalid display rotation".into())}
+    let rotation=rotation as i32;
     let pix=strval("pix_fmt");
     let codec=strval("codec_name");
     let alpha=pix.starts_with("yuva")||pix.starts_with("gbrap")||["rgba","bgra","argb","abgr","ya8","ya16le","ya16be"].contains(&pix.as_str());
@@ -295,6 +368,24 @@ mod tests{
         let mut i=info();i.audio_start_ms=Some(0);let plan=p.plan(&[i],Path::new("out.mp4")).unwrap();
         assert_eq!(plan.slots[0].start_frame,15);assert_eq!(plan.slots[1].skip_frames,15);assert_eq!(plan.frames,285);
         assert_eq!(plan.depth,8);assert!(plan.audio);assert!(plan.graph.contains("adelay=24000S"));assert!(plan.graph.contains("tpad=start=15"));assert!(!plan.graph.contains("hwdownload"));assert!(plan.graph.contains("format=nv12"));
+    }
+    #[test]fn normalize_geometry_and_defaults(){
+        let mut i=info();i.width=720;i.height=480;i.sar="8:9".into();i.rotation=90;
+        i.colorspace="smpte170m".into();i.primaries="".into();i.transfer="".into();i.range="pc".into();
+        assert_eq!(display_geometry(&i).unwrap(),(480,640,270));
+        let p=project();let plan=p.plan(&[i.clone()],Path::new("a")).unwrap();
+        assert!(plan.graph.contains("rotate=270:sar=1/1"));assert!(plan.graph.contains("color_primaries=smpte170m:color_trc=smpte170m"));assert!(!plan.graph.contains("range=limited"));assert!(!plan.graph.contains("hwdownload"));
+        i.rotation=45;assert!(display_geometry(&i).is_err());
+        assert!(check_matrix("0: 0 -65536 0\n1: 65536 0 0\n2: 0 0 1073741824").is_ok());
+        assert!(check_matrix("0: -65536 0 0\n1: 0 65536 0\n2: 0 0 1073741824").is_err());
+    }
+    #[test]fn presets_with_spacing(){
+        for p in [Preset::Single,Preset::Horizontal2,Preset::Vertical2,Preset::Horizontal3,Preset::Vertical3,Preset::LeftTwo,Preset::RightTwo,Preset::TopTwo,Preset::BottomTwo,Preset::Grid4,Preset::Horizontal4,Preset::Vertical4]{
+            let rects=preset_layout(p,1918,1078,10,14).unwrap();
+            for (i,r) in rects.iter().enumerate(){assert!(r.fits(1918,1078));assert!(r.x>=10&&r.y>=10&&r.x+r.w<=1908&&r.y+r.h<=1068);assert!(!rects[..i].iter().any(|q|r.overlaps(*q)))}
+        }
+        assert_eq!(preset_layout(Preset::LeftTwo,1920,1080,10,20).unwrap()[2],PixelRect::new(970,10,940,1060));
+        assert!(preset_layout(Preset::Grid4,10,10,10,10).is_err());
     }
     #[test]fn serde_roundtrip(){let p=project();let s=serde_json::to_string(&p).unwrap();let p2:Project=serde_json::from_str(&s).unwrap();assert_eq!(serde_json::to_string(&p2).unwrap(),s);}
     #[test]fn contain_and_three(){let mut p=project();p.slots[0].rect=PixelRect::new(0,0,960,540);p.slots[0].fit=Fit::Contain;let mut new=p.slots[0].clone();new.rect.y=540;p.slots.push(new);let plan=p.plan(&[info()],Path::new("a")).unwrap();assert_eq!(plan.slots[0].crop,PixelRect::new(0,0,1920,1080));assert!(plan.graph.contains("inputs=3"));assert!(!plan.graph.contains("scale="))}
