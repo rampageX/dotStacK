@@ -30,9 +30,9 @@ jobs:
       - name: Stage portable test package
         run: |
           New-Item -ItemType Directory -Path package
-          Copy-Item target/release/dotstack-m1.exe,docs/M11.md,run-m11.cmd -Destination package
+          Copy-Item target/release/dotstack-m1.exe,docs/M12.md,run-m12.cmd -Destination package
       - uses: actions/upload-artifact@v4
         with:
-          name: dotstack-m11-${{ github.sha }}-windows-x64
+          name: dotstack-m12-${{ github.sha }}-windows-x64
           path: package/
           if-no-files-found: error
