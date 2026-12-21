@@ -334,7 +334,9 @@ impl Project {
 fn strings(s:&[&str])->Vec<String>{s.iter().map(|v|v.to_string()).collect()}
 fn extend(v:&mut Vec<String>,s:&[&str]){v.extend(strings(s))}
 pub fn probe_media(ffprobe:&Path,src:&Source)->Result<MediaInfo>{
-    let out=Command::new(ffprobe).args(["-v","error","-show_streams","-show_format","-of","json"]).arg(&src.path).output().map_err(|e|e.to_string())?;
+    let mut command=Command::new(ffprobe);
+    #[cfg(all(windows,feature="ui"))] {use std::os::windows::process::CommandExt;command.creation_flags(0x08000000);}
+    let out=command.args(["-v","error","-show_streams","-show_format","-of","json"]).arg(&src.path).output().map_err(|e|e.to_string())?;
     if !out.status.success(){return Err(format!("ffprobe: {}",String::from_utf8_lossy(&out.stderr)))}
     let v:serde_json::Value=serde_json::from_slice(&out.stdout).map_err(|e|e.to_string())?;
     let streams=v["streams"].as_array().ok_or("no streams")?;

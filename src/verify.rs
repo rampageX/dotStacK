@@ -7,6 +7,10 @@ pub fn verify(fp:&Path,out:&Path,plan:&Plan,enc:Encoder,log:&Path)->R<()>{
     fs::write(log,[&o.stdout[..],&o.stderr[..]].concat())?;
     if !o.status.success(){return Err("ffprobe verification failed".into())}
     let v:serde_json::Value=serde_json::from_slice(&o.stdout)?;
+    verify_metadata(&v,plan,enc)
+}
+/// Shared stream invariants. M1 supplies ffprobe frame count; M2 supplies the actual NVDEC count.
+pub fn verify_metadata(v:&serde_json::Value,plan:&Plan,enc:Encoder)->R<()>{
     let streams=v["streams"].as_array().ok_or("no output streams")?;
     let s=streams.iter().find(|v|v["codec_type"].as_str()==Some("video")).ok_or("no output video stream")?;
     let expected=match enc{Encoder::Hevc=>"hevc",Encoder::Av1=>"av1",Encoder::H264=>"h264"};

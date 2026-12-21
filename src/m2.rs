@@ -35,6 +35,32 @@ pub fn export_progress(log:&str,total:u32)->Option<u32>{
     let frame=complete.lines().rev().find_map(|line|line.strip_prefix("frame=")?.trim().parse::<u64>().ok())?;
     Some((frame.saturating_mul(100)/u64::from(total)).min(99) as u32)
 }
+/// Full hardware decode into the null muxer. No video encode, download, or CPU fallback.
+pub fn verify_decode_args(path:&Path)->Result<Vec<String>>{
+    let mut argv=["-hide_banner","-nostdin","-xerror","-loglevel","verbose","-benchmark","-progress","pipe:1","-stats_period","0.2","-init_hw_device",NVIDIA_VULKAN_DEVICE,"-init_hw_device",CUDA_FROM_VULKAN,"-filter_hw_device","cu","-noautorotate","-hwaccel","cuda","-hwaccel_device","cu","-hwaccel_output_format","cuda","-err_detect","explode","-i"].iter().map(|s|s.to_string()).collect::<Vec<_>>();
+    argv.push(path.to_str().ok_or("non-Unicode verification path")?.into());
+    argv.extend(["-map","0:v:0","-map","0:a:0?","-vf","null","-c:v","wrapped_avframe","-pix_fmt","cuda","-fps_mode","passthrough","-c:a","pcm_s16le","-f","null","-"].iter().map(|s|s.to_string()));
+    Ok(argv)
+}
+pub fn verified_frame_count(log:&str,progress:&str,expected:u32)->Result<u32>{
+    if !log.lines().any(|l|l.contains("input from stream")&&l.contains("pixfmt:cuda"))||
+       !log.lines().any(|l|l.contains("Video: wrapped_avframe, cuda")){
+        return Err("NVDEC verification hardware-frame evidence missing".into())
+    }
+    if !progress.lines().any(|l|l.trim()=="progress=end"){return Err("NVDEC verification progress did not finish".into())}
+    let frames=progress.lines().rev().find_map(|l|l.strip_prefix("frame=")?.trim().parse::<u32>().ok()).ok_or("NVDEC frame count missing")?;
+    if frames!=expected{return Err(format!("NVDEC decoded {frames}, expected {expected} frames"))}
+    Ok(frames)
+}
+/// Cache schema is independent of application build SHA, invalidated on hardware/tool changes.
+#[derive(Clone,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+pub struct CapabilityIdentity{pub schema:u32,pub ffmpeg:String,pub size:u64,pub modified_ns:String,pub gpu:String}
+#[derive(Clone,Debug,serde::Serialize,serde::Deserialize)]
+pub struct CapabilityCache{pub identity:CapabilityIdentity,pub mask:u32}
+pub fn cached_capability(bytes:&[u8],identity:&CapabilityIdentity)->Option<u32>{
+    let cache:CapabilityCache=serde_json::from_slice(bytes).ok()?;
+    (cache.identity==*identity&&cache.mask>0&&cache.mask&!7==0).then_some(cache.mask)
+}
 /// M2 production processes stop on the first FFmpeg error; leave M1 CLI plans unchanged.
 pub fn strict_gpu_args(argv:&mut Vec<String>){
     if !argv.iter().any(|v|v=="-xerror"){argv.insert(0,"-xerror".into());}
@@ -148,5 +174,23 @@ mod tests{
         validate_rects(&[tiny],1920,1080).unwrap();
     }
     #[test]fn progress_is_bounded_and_ignores_partial_lines(){assert_eq!(export_progress("frame=20\r\nprogress=continue\r\nframe=9",100),Some(20));assert_eq!(export_progress("frame=100\nprogress=end\n",100),Some(99));assert_eq!(export_progress("frame=100",100),None);}
+    #[test]fn verify_requires_all_hardware_frames(){
+        let a=verify_decode_args(Path::new("out.mp4")).unwrap();
+        assert!(a.contains(&"cuda".into()));assert!(a.contains(&"-xerror".into()));
+        assert!(!a.iter().any(|x|x=="-frames:v"||x.contains("hwdownload")||x.ends_with("_nvenc")));
+        let log="input from stream 0:0 pixfmt:cuda\nVideo: wrapped_avframe, cuda(tv)";
+        assert_eq!(verified_frame_count(log,"frame=59\nprogress=continue\nframe=60\nprogress=end\n",60).unwrap(),60);
+        assert!(verified_frame_count(log,"frame=59\nprogress=end\n",60).is_err());
+        assert!(verified_frame_count(log,"frame=60\nprogress=continue\n",60).is_err());
+        assert!(verified_frame_count("Video: wrapped_avframe, yuv420p","frame=60\nprogress=end\n",60).is_err());
+    }
+    #[test]fn capability_cache_matches_hardware_and_binary(){
+        let mut id=CapabilityIdentity{schema:1,ffmpeg:"ffmpeg.exe".into(),size:1,modified_ns:"2".into(),gpu:"GPU-X, driver 1".into()};
+        let data=serde_json::to_vec(&CapabilityCache{identity:id.clone(),mask:3}).unwrap();
+        assert_eq!(cached_capability(&data,&id),Some(3));
+        id.gpu="GPU-X, driver 2".into();assert_eq!(cached_capability(&data,&id),None);
+        id.gpu="GPU-X, driver 1".into();id.size=2;assert_eq!(cached_capability(&data,&id),None);
+        assert_eq!(cached_capability(b"bad",&id),None);
+    }
     #[test]fn invalid_edit(){assert!(validate_rects(&[PixelRect::new(0,0,960,1080),PixelRect::new(958,0,960,1080)],1920,1080).is_err());}
 }

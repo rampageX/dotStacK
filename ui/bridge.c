@@ -8,7 +8,7 @@
 #include <string.h>
 #include <math.h>
 typedef struct {
- uint32_t w,h,count,selected,busy,serial,pw,ph,cap,frame,max_frame,codec,qp,main_slot;
+ uint32_t w,h,count,selected,busy,serial,pw,ph,cap,cap_state,frame,max_frame,codec,qp,main_slot;
  int32_t audio_slot; uint32_t fps[2]; uint64_t duration; uint32_t policy,bg[3];
  uint32_t rects[4][4],crop[4],media[2],fit,view,source_max,preset,margin,gap,effective[4],progress,exporting;
  int64_t trim[3];uint32_t eof,occupied[4];
@@ -136,7 +136,7 @@ static void frame(cui_ctx *ui,void *data){
    if(cui_button(ui,"Open project",.disabled=s->busy))dialog(w,2);
    if(cui_button(ui,"Save project",.disabled=s->busy))dialog(w,1);
    if(cui_button(ui,"FFmpeg",.disabled=s->busy))dialog(w,0);
-   if(cui_button(ui,"Probe NVENC",.disabled=s->busy))stack_action(16,0,0,0,0);
+   if(cui_button(ui,"Recheck NVENC",.disabled=s->busy))stack_action(16,0,0,0,0);
   }
   cui_row(ui,.width=CUI_FILL,.gap=8){
    cui_select(ui,"preset",presets,12,&w->preset,.width=CUI_FILL);
@@ -187,7 +187,7 @@ static void frame(cui_ctx *ui,void *data){
      if(cui_button(ui,"Apply time",.disabled=s->busy))stack_action(7,num(w->trim[0]),num(w->trim[1]),num(w->trim[2]),w->eof);
      cui_text(ui,"Output",.font=CUI_FONT_MEDIUM,.color=CUI_COLOR_ACCENT);
      cui_select(ui,"codec",codecs,3,&w->codec,.width=CUI_FILL);
-     char caps[96];snprintf(caps,sizeof(caps),"NVENC  HEVC %s  H264 %s  AV1 %s",s->cap&1?"OK":"--",s->cap&2?"OK":"--",s->cap&4?"OK":"--");cui_text(ui,caps,.width=CUI_FILL,.color=CUI_COLOR_TEXT_SECONDARY);
+     char caps[96];snprintf(caps,sizeof(caps),"NVENC  HEVC %s  H264 %s  AV1 %s",s->cap&1?"OK":s->cap_state==2?"N/A":s->cap_state==1?"...":"--",s->cap&2?"OK":s->cap_state==2?"N/A":s->cap_state==1?"...":"--",s->cap&4?"OK":s->cap_state==2?"N/A":s->cap_state==1?"...":"--");cui_text(ui,caps,.width=CUI_FILL,.color=CUI_COLOR_TEXT_SECONDARY);
      cui_input(ui,"qp",w->qp,24,.width=CUI_FILL,.suffix="QP");
      cui_row(ui,.width=CUI_FILL,.gap=5){cui_select(ui,"audio",audio,5,&w->audio,.width=CUI_FILL);cui_select(ui,"main",slots,s->count,&w->main,.width=CUI_FILL);}
      if(cui_button(ui,"Apply codec / audio / main",.disabled=s->busy))stack_action(8,w->codec,num(w->qp),w->audio-1,w->main);
