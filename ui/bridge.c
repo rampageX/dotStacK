@@ -31,7 +31,7 @@ typedef struct{
  preview_seek seek; char drops[4][32768]; int first_drop; bool rectangle_open,crop_open,time_open,technical_open;
  char rect[4][24],crop[4][24],trim[3][24],width[24],height[24],margin[24],gap[24],qp[24],fpsn[24],fpsd[24],duration[24],hex[24]; cui_color gap_color;
  int preset,codec,main,fit,eof,policy,swap,tab,fps_mode;
- float time,source_time,wheel; cui_rect board; int dragging,axis; uint32_t edge; float mx,my; uint32_t orig[4]; bool first;
+ float time,source_time,wheel,split_ratio,split_grab; bool split_drag,split_hover; cui_rect board; int dragging,axis; uint32_t edge; float mx,my; uint32_t orig[4]; bool first;
 } window;
 static const char *presets[]={"Single","Left / right","Top / bottom","Three columns","Three rows","Left two / right one","Right two / left one","Top two / bottom one","Bottom two / top one","Four grid","Four columns","Four rows"};
 static const char *codecs[]={"HEVC 10-bit","H.264 8-bit","AV1 10-bit"};
@@ -84,7 +84,7 @@ static bool crop_input_hook(cui_ctx *ui,const cui_input_event *event,void *data)
   cui_vec2 m=cui_mouse_pos(ui);
   if(m.x>=r.x&&m.x<=r.x+r.w&&m.y>=r.y&&m.y<=r.y+r.h){w->wheel+=event->delta.y;return true;}
  }
- if(event->kind==CUI_INPUT_FOCUS&&!event->focused){w->dragging=0;w->wheel=0;}
+ if(event->kind==CUI_INPUT_FOCUS&&!event->focused){w->dragging=0;w->wheel=0;w->split_drag=false;}
  return false;
 }
 static void paint(cui_ctx *ui,cui_rect area,void *data){
@@ -173,7 +173,13 @@ static void paint_logo(cui_ctx *ui,cui_rect r,void *data){
  cui_draw_rect(ui,(cui_rect){x+17*scale,y+2*scale,13*scale,13*scale},round,red);
  cui_draw_rect(ui,(cui_rect){x+17*scale,y+17*scale,13*scale,13*scale},round,red);
 }
-static void frame(cui_ctx *ui,void *data){
+static void paint_splitter(cui_ctx *ui,cui_rect r,void *data){
+ window *w=*(window**)data;float x=r.x+r.w/2;
+ cui_color color=w->split_drag||w->split_hover?CUI_RGBA(0x74b8ffff):CUI_RGBA(0x535962ff);
+ cui_draw_rect(ui,(cui_rect){x-0.5f,r.y+2,1,r.h-4},CUI_CORNERS(0),color);
+ if(r.h>=26)cui_draw_rect(ui,(cui_rect){x-1.5f,r.y+r.h/2-12,3,24},CUI_CORNERS(1.5f),color);
+}
+static void frame_body(cui_ctx *ui,void *data){
  window *w=data;snapshot *s=&w->s;
  int count=cui_dropped_file_count(ui);
  // Preserve the original painted drop target even when a preview worker is busy.
@@ -223,8 +229,15 @@ static void frame(cui_ctx *ui,void *data){
  // Exact composite updates after layout edits, but never replace the independent opening thumbnails with a black frame.
  if(changed&&!s->initial&&!s->view&&!s->pw&&have_source&&!s->busy)seek_request(&w->seek,false,(uint32_t)fminf(w->time,s->max_frame),GetTickCount64());
  w->first=false;
- float panel=inspector_width(cui_viewport_size(ui).x);
- cui_column(ui,.width=CUI_FILL,.height=CUI_FILL,.pad=12,.gap=8,.bg=CUI_COLOR_BACKGROUND){
+ float viewport=cui_viewport_size(ui).x;
+ if(w->split_drag){
+  w->split_ratio=inspector_ratio_from_divider(viewport,cui_mouse_pos(ui).x-w->split_grab);
+  if(!cui_mouse_down(ui,CUI_MOUSE_LEFT))w->split_drag=false;
+ }
+ float panel=inspector_width(viewport,w->split_ratio);
+ bool wide=inspector_groups(panel)==2;
+ float group_budget=inspector_group_budget(panel);
+ cui_column(ui,.width=CUI_FILL,.height=CUI_FILL,.pad=WORKSPACE_PAD,.gap=8,.bg=CUI_COLOR_BACKGROUND){
   cui_row(ui,.width=CUI_FILL,.gap=8,.align=CUI_ALIGN_CENTER){
    cui_canvas(ui,"brand",CUI_PX(28),CUI_PX(28),paint_logo,NULL,0);
    cui_text(ui,"dotStacK  /  M2",.font=CUI_FONT_MEDIUM,.width=CUI_FILL,.color=CUI_COLOR_ACCENT);
@@ -259,7 +272,7 @@ static void frame(cui_ctx *ui,void *data){
     else stack_action(10,(rgb>>16)&255,(rgb>>8)&255,rgb&255,0);
    }
   }
-  cui_row(ui,.width=CUI_FILL,.height=CUI_FILL,.gap=10){
+  cui_row(ui,.width=CUI_FILL,.height=CUI_FILL,.gap=0){
    cui_column(ui,.width=CUI_FILL,.height=CUI_FILL,.gap=5){
     window *ptr=w;cui_canvas_result c=cui_canvas(ui,"composition",CUI_FILL,CUI_FILL,paint,&ptr,sizeof(ptr));canvas_input(ui,w,c);
     cui_row(ui,.width=CUI_FILL,.gap=4){for(unsigned i=0;i<s->count;i++){cui_push_id_int(ui,i);if(cui_button(ui,letters[i],.variant=s->selected==i?CUI_BUTTON_PRIMARY:CUI_BUTTON_SECONDARY,.disabled=s->busy)){stack_action(0,i,0,0,0);w->tab=0;w->seek.pending=false;}cui_text(ui,s->occupied[i]?"Loaded":"Empty",.color=CUI_COLOR_TEXT_SECONDARY);cui_pop_id(ui);}}
@@ -281,6 +294,13 @@ static void frame(cui_ctx *ui,void *data){
      if(w->seek.pending)snprintf(view,sizeof(view),"Preview queued | frame %u",w->seek.frame);cui_text(ui,view,.width=CUI_FILL,.color=CUI_COLOR_TEXT_SECONDARY);
     }
    }
+   window *split_ptr=w;
+   cui_canvas_result divider=cui_canvas(ui,"inspector-divider",CUI_PX(WORKSPACE_DIVIDER),CUI_FILL,paint_splitter,&split_ptr,sizeof(split_ptr));
+   w->split_hover=divider.hovered;
+   if(divider.pressed&&cui_mouse_down(ui,CUI_MOUSE_LEFT)){
+    w->split_drag=true;w->split_grab=cui_mouse_pos(ui).x-(divider.rect.x+divider.rect.w/2);
+   }
+   if(w->split_drag||w->split_hover)cui_set_cursor(ui,CUI_CURSOR_RESIZE_EW);
    cui_column(ui,.width=CUI_PX(panel),.height=CUI_FILL,.gap=5){
     cui_tabs(ui,"inspector-tabs",tabs,2,&w->tab,.variant=CUI_TABS_PILL,.full_width=true);
    cui_scroll(ui,.id=w->tab?"output-inspector":"source-inspector",.width=CUI_FILL,.height=CUI_FILL){
@@ -288,6 +308,8 @@ static void frame(cui_ctx *ui,void *data){
      if(w->tab==0){
      char source_title[32];snprintf(source_title,sizeof(source_title),"Source %s",letters[s->selected]);cui_text(ui,source_title,.font=CUI_FONT_MEDIUM,.color=CUI_COLOR_ACCENT);
      cui_text(ui,s->occupied[s->selected]?s->names[s->selected]:"Drop a file onto a tile or select Import",.width=CUI_FILL);
+     cui_box(ui,.dir=wide?CUI_ROW:CUI_COLUMN,.width=CUI_FILL,.gap=INSPECTOR_GROUP_GAP){
+     cui_column(ui,.width=CUI_FILL,.gap=7){
      cui_row(ui,.width=CUI_FILL,.gap=5){
       if(cui_button(ui,"Import / replace",.disabled=s->busy))dialog(w,5);
       if(cui_button(ui,"Clear",.disabled=s->busy))stack_action(1,0,0,0,0);
@@ -299,28 +321,36 @@ static void frame(cui_ctx *ui,void *data){
       if(cui_button(ui,"Reset crop"))stack_action(6,w->fit,0,0,0);
       if(s->view)cui_text(ui,"Draw crop: left drag | Move: right drag | Zoom: wheel",.width=CUI_FILL,.color=CUI_COLOR_TEXT_SECONDARY);
      }
+     }
+     cui_column(ui,.width=CUI_FILL,.gap=7){
      cui_accordion(ui,"Tile position / size",&w->rectangle_open){
-      inputs4(ui,w->rect,"rect",panel);
+      inputs4(ui,w->rect,"rect",group_budget);
       if(cui_button(ui,"Apply rectangle",.disabled=s->busy))stack_action(4,num(w->rect[0]),num(w->rect[1]),num(w->rect[2]),num(w->rect[3]));
      }
      cui_accordion(ui,"Exact crop coordinates",&w->crop_open){
-      inputs4(ui,w->crop,"crop",panel);
+      inputs4(ui,w->crop,"crop",group_budget);
       if(cui_button(ui,"Apply crop",.disabled=s->busy||!s->occupied[s->selected]))stack_action(5,num(w->crop[0]),num(w->crop[1]),num(w->crop[2]),num(w->crop[3]));
      }
      cui_accordion(ui,"Trim / sync",&w->time_open){
       const char *trim_labels[]={"Start (s)","End (s, 0=auto)","Shift (s)"};char *trim_values[]={w->trim[0],w->trim[1],w->trim[2]};
-      labeled_inputs(ui,trim_values,trim_labels,3,"trim",panel);
+      labeled_inputs(ui,trim_values,trim_labels,3,"trim",group_budget);
       cui_select(ui,"end",ends,2,&w->eof,.width=CUI_FILL,.label="When video ends");
       if(cui_button(ui,"Apply trim",.disabled=s->busy||!s->occupied[s->selected])){
        int64_t in,out,shift;if(seconds_ms(w->trim[0],&in)&&seconds_ms(w->trim[1],&out)&&seconds_ms(w->trim[2],&shift))stack_action(7,in,out,shift,w->eof);else stack_action(23,0,0,0,0);
       }
      }
+     }
+     }
      }else{
      cui_text(ui,"Output settings",.font=CUI_FONT_MEDIUM,.color=CUI_COLOR_ACCENT);
+     cui_box(ui,.dir=wide?CUI_ROW:CUI_COLUMN,.width=CUI_FILL,.gap=INSPECTOR_GROUP_GAP){
+     cui_column(ui,.width=CUI_FILL,.gap=7){
      cui_select(ui,"codec",codecs,3,&w->codec,.width=CUI_FILL,.label="Video encoder");
      char caps[96];snprintf(caps,sizeof(caps),"NVENC  HEVC %s  H264 %s  AV1 %s",s->cap&1?"OK":s->cap_state==2?"N/A":s->cap_state==1?"...":"--",s->cap&2?"OK":s->cap_state==2?"N/A":s->cap_state==1?"...":"--",s->cap&4?"OK":s->cap_state==2?"N/A":s->cap_state==1?"...":"--");cui_text(ui,caps,.width=CUI_FILL,.color=CUI_COLOR_TEXT_SECONDARY);
      cui_input(ui,"qp",w->qp,24,.width=CUI_FILL,.label="Quality (QP, lower = better)");
      audio_select(ui,s);
+     }
+     cui_column(ui,.width=CUI_FILL,.gap=7){
      cui_select(ui,"main",slots,s->count,&w->main,.width=CUI_FILL,.label="Main video");
      int old_fps=w->fps_mode;
      if(cui_select(ui,"frame rate",frame_rates,FPS_CUSTOM+1,&w->fps_mode,.width=CUI_FILL,.label="Output frame rate")&&w->fps_mode==FPS_CUSTOM&&old_fps!=FPS_CUSTOM){
@@ -328,10 +358,12 @@ static void frame(cui_ctx *ui,void *data){
      }
      if(w->fps_mode==FPS_CUSTOM){
       const char *labels[]={"Numerator","Denominator"};char *values[]={w->fpsn,w->fpsd};
-      labeled_inputs(ui,values,labels,2,"custom fps",panel);
+      labeled_inputs(ui,values,labels,2,"custom fps",group_budget);
      }
      cui_input(ui,"duration",w->duration,24,.width=CUI_FILL,.label="Duration (seconds; 0 = auto)");
      if(strtod(w->duration,NULL)==0)cui_select(ui,"duration policy",policies,2,&w->policy,.width=CUI_FILL,.label="Automatic duration");
+     }
+     }
      if(cui_button(ui,"Apply output settings",.disabled=s->busy)){
       int64_t ms;int64_t n=w->fps_mode==FPS_CUSTOM?num(w->fpsn):(int64_t)fps_presets[w->fps_mode][0];
       int64_t d=w->fps_mode==FPS_CUSTOM?num(w->fpsd):(int64_t)fps_presets[w->fps_mode][1];
@@ -359,8 +391,13 @@ static void frame(cui_ctx *ui,void *data){
   stack_action(w->seek.source?18:11,frame,0,0,0);w->seek.pending=false;
  }else if(!s->busy&&!w->seek.pending&&s->initial&&s->pending_thumbs&&w->first_drop<0)stack_action(22,0,0,0,0);
 }
+static void frame(cui_ctx *ui,void *data){
+ cui_app_set_live_frame_blocked(true);
+ frame_body(ui,data);
+ cui_app_set_live_frame_blocked(false);
+}
 int stack_cui_run(void){
- window w={0};w.first=true;w.first_drop=-1;w.preset=1;strcpy(w.margin,"0");strcpy(w.gap,"0");
+ window w={0};w.split_ratio=INSPECTOR_DEFAULT_RATIO;w.first=true;w.first_drop=-1;w.preset=1;strcpy(w.margin,"0");strcpy(w.gap,"0");
  cui_app_desc d={.title="dotStacK - M2 UI test",.width=1180,.height=760,.min_width=950,.min_height=600,.theme=CUI_THEME_DARK,.renderer=CUI_RENDERER_OPENGL,.continuous=true};
  w.app=cui_app_create(&d);if(!w.app)return 1;
  HWND hwnd=(HWND)cui_app_native_window(w.app);
@@ -370,7 +407,9 @@ int stack_cui_run(void){
  if(large)SendMessageW(hwnd,WM_SETICON,ICON_BIG,(LPARAM)large);
  if(small)SendMessageW(hwnd,WM_SETICON,ICON_SMALL,(LPARAM)small);
  cui_set_input_hook(cui_app_ui(w.app),crop_input_hook,&w);
+ cui_app_set_live_frame(w.app,frame,&w);
  while(cui_app_frame(w.app)){frame(cui_app_ui(w.app),&w);cui_end_frame(cui_app_ui(w.app));}
+ cui_app_set_live_frame(w.app,NULL,NULL);
  cui_set_input_hook(cui_app_ui(w.app),NULL,NULL);
  if(w.tex)cui_image_destroy(cui_app_ui(w.app),w.tex);for(int i=0;i<4;i++)if(w.thumbs[i])cui_image_destroy(cui_app_ui(w.app),w.thumbs[i]);cui_app_destroy(w.app);return 0;
 }
