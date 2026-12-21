@@ -254,6 +254,13 @@ fn put(dst:&mut [u8],s:&str){let mut n=s.len().min(dst.len()-1);while !s.is_char
  if let Some(c)=&a.edit.cells[a.selected]{let (w,h,_)=display_geometry(&c.info)?;s.media=[w,h];if let Ok(p)=source_view_project(&c.source,&c.info){if let Ok(plan)=p.plan(&[c.info.clone()],Path::new("source.mp4")){s.source_max=if c.source.kind==MediaKind::Still{0}else{plan.frames-1};}}let r=c.slot.crop.unwrap_or(PixelRect::new(0,0,w,h));s.crop=[r.x,r.y,r.w,r.h];s.fit=u32::from(c.slot.fit==Fit::Contain);s.trim=[c.slot.in_ms as i64,c.slot.out_ms.map_or(0,|v|v as i64),c.slot.offset_ms];s.eof=u32::from(c.slot.end_policy==EndPolicy::Freeze);}
  Ok(())
 })}
+/// Snapshot supplied by the bridge is the last displayed frame, not a new plan.
+#[no_mangle]pub extern "C" fn stack_drop_target(s:*const Snapshot,x:f32,y:f32,w:f32,h:f32,px:f32,py:f32)->u32{
+ if s.is_null(){return 0}
+ let s=unsafe{&*s};
+ let rects=s.rects[..(s.count as usize).min(4)].iter().map(|r|PixelRect::new(r[0],r[1],r[2],r[3])).collect::<Vec<_>>();
+ drop_target(&rects,(s.w,s.h),[x as f64,y as f64,w as f64,h as f64],[px as f64,py as f64],s.selected as usize,s.view!=0) as u32
+}
 #[no_mangle]pub extern "C" fn stack_image(out:*mut u8,cap:usize)->i32{boundary(|a|{let i=a.image.as_ref().ok_or("No current preview")?;if out.is_null()||cap<i.rgba.len(){return Err("image buffer too small".into())}unsafe{std::ptr::copy_nonoverlapping(i.rgba.as_ptr(),out,i.rgba.len())};Ok(())})}
 #[no_mangle]pub extern "C" fn stack_import(index:u32,path:*const c_char)->i32{boundary(|a|{
  let path=PathBuf::from(string(path)?);let source=Source{kind:kind(&path),path};let info=probe_media(&a.ff.with_file_name("ffprobe.exe"),&source)?;display_geometry(&info)?;if matches!(info.transfer.as_str(),"smpte2084"|"arib-std-b67"){return Err("HDR not supported".into())}

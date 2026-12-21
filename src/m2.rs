@@ -119,6 +119,18 @@ pub fn validate_rects(rects:&[PixelRect],w:u32,h:u32)->Result<()> {
         if rects[..i].iter().any(|b|r.x<b.x+b.w&&b.x<r.x+r.w&&r.y<b.y+b.h&&b.y<r.y+r.h){return Err("rectangles overlap".into())}
     } Ok(())
 }
+/// Route an OS drop using the *painted* canvas and logical client coordinates.
+/// In source view, letterbox, margins, gaps or other UI areas, use the selection.
+pub fn drop_target(rects:&[PixelRect],canvas:(u32,u32),board:[f64;4],point:[f64;2],selected:usize,source_view:bool)->usize{
+    let fallback=selected.min(rects.len().saturating_sub(1));
+    let [x,y,w,h]=board;let [px,py]=point;
+    if source_view||canvas.0==0||canvas.1==0||w<=0.0||h<=0.0||
+       !board.iter().chain(point.iter()).all(|v|v.is_finite())||
+       px<x||py<y||px>=x+w||py>=y+h{return fallback}
+    let xx=(px-x)*f64::from(canvas.0)/w;
+    let yy=(py-y)*f64::from(canvas.1)/h;
+    rects.iter().position(|r|xx>=f64::from(r.x)&&xx<f64::from(r.x+r.w)&&yy>=f64::from(r.y)&&yy<f64::from(r.y+r.h)).unwrap_or(fallback)
+}
 /// Exact preset spacing when untouched, otherwise apply deltas to the edited
 /// rectangles, retaining independent split positions and existing custom gaps.
 pub fn spacing_layout(rects:&[PixelRect],canvas:(u32,u32),preset:Option<Preset>,old:(u32,u32),new:(u32,u32))->Result<Vec<PixelRect>>{
@@ -239,6 +251,28 @@ mod tests{
     #[test]fn bounded_preview_size(){assert_eq!(preview_size(3840,2160),(960,540));assert_eq!(preview_size(1080,1920),(540,960));assert_eq!(preview_size(640,480),(640,480));}
     #[test]fn all_presets_rescale_without_overlap(){for p in PRESETS{let r=preset_layout(p,1920,1080,0,0).unwrap();validate_rects(&r,1920,1080).unwrap();resize_rects(&r,(1920,1080),(1080,1920)).unwrap();}}
     #[test]fn shared_grid_split(){let r=preset_layout(Preset::Grid4,1920,1080,0,0).unwrap();let next=move_shared_edge(&r,(1920,1080),960,800,false).unwrap();assert_eq!(next[0],PixelRect::new(0,0,800,540));assert_eq!(next[1],PixelRect::new(800,0,1120,540));assert_eq!(next[2],PixelRect::new(0,540,800,540));assert_eq!(next[3],PixelRect::new(800,540,1120,540));assert!(move_shared_edge(&r,(1920,1080),960,-2,false).is_err());assert!(move_shared_edge(&r,(1920,1080),960,801,false).is_err());}
+    #[test]fn drop_targets_use_painted_canvas_and_exclude_gaps(){
+        let rects=preset_layout(Preset::LeftTwo,1920,1080,20,20).unwrap();
+        let board=[100.0,50.0,960.0,540.0];
+        // top-left, bottom-left, full-height right (non-selected).
+        for (p,expected) in [([200.0,100.0],0),([200.0,450.0],1),([900.0,200.0],2)]{
+            assert_eq!(drop_target(&rects,(1920,1080),board,p,1,false),expected);
+        }
+        // Vertical gap, horizontal gap, outer margin, outside board, nonclient,
+        // and exact right/bottom edge all fall back to the selected slot.
+        for p in [[580.0,200.0],[200.0,320.0],[105.0,55.0],[99.0,100.0],[-1.0,-1.0],[1060.0,100.0],[200.0,590.0]]{
+            assert_eq!(drop_target(&rects,(1920,1080),board,p,1,false),1);
+        }
+        assert_eq!(drop_target(&rects,(1920,1080),board,[900.0,200.0],0,true),0);
+        assert_eq!(drop_target(&rects,(1920,1080),[0.0;4],[0.0;2],2,false),2);
+        assert_eq!(drop_target(&rects,(1920,1080),board,[f64::NAN,200.0],1,false),1);
+        // Non-uniform edited split and logical coordinates on a smaller display.
+        let custom=[PixelRect::new(0,0,800,1080),PixelRect::new(820,0,1100,1080)];
+        let b=[20.0,30.0,480.0,270.0];
+        assert_eq!(drop_target(&custom,(1920,1080),b,[230.0,100.0],0,false),1);
+        assert_eq!(drop_target(&custom,(1920,1080),b,[222.0,100.0],1,false),1);
+        assert_eq!(drop_target(&custom,(1920,1080),b,[222.0,100.0],0,false),0);
+    }
     #[test]fn independent_spacing_and_resize(){
         for p in PRESETS{
             let r=preset_layout(p,1920,1080,0,0).unwrap();

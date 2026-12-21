@@ -17,6 +17,7 @@ typedef struct {
 extern int32_t stack_snapshot(snapshot*);
 extern int32_t stack_image(uint8_t*,size_t);
 extern int32_t stack_import(uint32_t,const char*);
+extern uint32_t stack_drop_target(const snapshot*,float,float,float,float,float,float);
 extern int32_t stack_action(uint32_t,int64_t,int64_t,int64_t,int64_t);
 extern int32_t stack_path(uint32_t,const char*);
 typedef struct{
@@ -124,13 +125,33 @@ static void inputs4(cui_ctx *ui,char a[4][24],const char *id){
  cui_row(ui,.width=CUI_FILL,.gap=4){for(int i=0;i<4;i++){cui_push_id_int(ui,i);cui_column(ui,.width=CUI_FILL,.gap=2){cui_text(ui,labels[i],.color=CUI_COLOR_TEXT_SECONDARY);cui_input(ui,"v",a[i],24,.width=CUI_FILL);}cui_pop_id(ui);}}cui_pop_id(ui);
 }
 static void frame(cui_ctx *ui,void *data){
- window *w=data;snapshot *s=&w->s;if(stack_snapshot(s)!=1)return;
+ window *w=data;snapshot *s=&w->s;
+ int count=cui_dropped_file_count(ui);
+ // Hit-test against the visible frame before refreshing the Rust snapshot.
+ // CUI records the OS drop coordinates independently of subsequent mouse motion.
+ uint32_t target=0;
+ if(count>0&&!w->first){
+  cui_vec2 pt=cui_dropped_file_pos(ui);cui_rect b=w->board;
+  target=stack_drop_target(s,b.x,b.y,b.w,b.h,pt.x,pt.y);
+ }
+ if(stack_snapshot(s)!=1)return;
+ if(count>0&&!s->busy&&s->count){
+  if(w->first||target>=s->count)target=s->selected;
+  int selected=-1;
+  for(int i=0;i<count&&i<(int)s->count;i++){
+   unsigned slot=(target+(unsigned)i)%s->count;
+   if(stack_import(slot,cui_dropped_file(ui,i))==1&&selected<0)selected=(int)slot;
+  }
+  if(selected>=0)stack_action(0,selected,0,0,0);
+  w->dragging=0;
+  // Refresh geometry, selection and texture before this frame is drawn.
+  if(stack_snapshot(s)!=1)return;
+ }
  if(w->first||w->serial!=s->serial||w->selected!=s->selected){
   if(w->first||w->serial!=s->serial){if(w->tex)cui_image_destroy(ui,w->tex);w->tex=0;if(s->pw&&s->ph){size_t len=(size_t)s->pw*s->ph*4;uint8_t *p=malloc(len);if(p){if(stack_image(p,len)==1)w->tex=cui_image_create(ui,s->pw,s->ph,p);free(p);}}}
   if(w->selected!=s->selected)w->source_time=0;if(s->view)w->source_time=(float)s->frame;
   fields(w);w->serial=s->serial;w->selected=s->selected;w->first=false;
  }
- if(!s->busy){int count=cui_dropped_file_count(ui);for(int i=0;i<count&&i<(int)s->count;i++){unsigned slot=(s->selected+i)%s->count;stack_import(slot,cui_dropped_file(ui,i));}}
  cui_column(ui,.width=CUI_FILL,.height=CUI_FILL,.pad=12,.gap=8,.bg=CUI_COLOR_BACKGROUND){
   cui_row(ui,.width=CUI_FILL,.gap=8){
    cui_text(ui,"dotStacK  /  M2",.font=CUI_FONT_MEDIUM,.width=CUI_FILL,.color=CUI_COLOR_ACCENT);
@@ -181,7 +202,7 @@ static void frame(cui_ctx *ui,void *data){
    cui_scroll(ui,.id="inspector",.width=CUI_PX(320),.height=CUI_FILL){
     cui_column(ui,.width=CUI_FILL,.gap=7,.pad=8,.bg=CUI_COLOR_SURFACE_RAISED){
      cui_text(ui,"Selected source",.font=CUI_FONT_MEDIUM,.color=CUI_COLOR_ACCENT);
-     cui_text(ui,s->occupied[s->selected]?s->names[s->selected]:"Drop a file here or select Import",.width=CUI_FILL);
+     cui_text(ui,s->occupied[s->selected]?s->names[s->selected]:"Drop a file onto a tile or select Import",.width=CUI_FILL);
      cui_row(ui,.width=CUI_FILL,.gap=5){
       if(cui_button(ui,"Import / replace",.disabled=s->busy))dialog(w,5);
       if(cui_button(ui,"Clear",.disabled=s->busy))stack_action(1,0,0,0,0);
