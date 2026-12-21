@@ -22,7 +22,7 @@
 ## Requirements
 
 - Windows x64 and an NVIDIA GPU with working CUDA, Vulkan, NVDEC and NVENC, with a current compatible driver.
-- A **compatible patched FFmpeg build** and its matching ffprobe. The tested builds are from [rampageX/FFmpeg](https://github.com/rampageX/FFmpeg); use the GPU-enabled build supporting the CUDA/Vulkan interop and libplacebo options described in [Technical documentation](docs/TECHNICAL.md). Ordinary FFmpeg builds are not guaranteed to work.
+- **[Download FGS FFmpeg Master — Windows x64 Static](https://github.com/rampageX/FFmpeg/releases/download/fgs-2026.12.20-tritium/FGS-FFmpeg-Master-Windows-x64-Static.zip)** and use its matching ffprobe ([release details](https://github.com/rampageX/FFmpeg/releases/tag/fgs-2026.12.20-tritium)). Use the patched Master, not the unpatched Stable 9.1 build; ordinary FFmpeg builds are not guaranteed to work.
 - A writable program directory. No installation or administrator access is required. FFmpeg is not bundled.
 
 ## Quick start

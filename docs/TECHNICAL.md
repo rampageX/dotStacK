@@ -49,3 +49,11 @@ Windows CI runs Rust and native CUI tests, then builds the GUI and verifies the 
 - [M2 UI development and acceptance](M2.md), [M2 handoff (historical)](HANDOFF-M2.md)
 
 M2 Test 18 (`03a0f3d8868ed6d5f894668eeb56d2087c7c98e3`) was accepted by the operator on 2026-12-21. Earlier independent GPU selftests: T600 Test 12, 12 PASS / 1 N/A / 0 FAIL (AV1 NVDEC unsupported); RTX 4080 Test 15, 15 PASS / 0 FAIL including AV1 10-bit NVENC and NVDEC verification. The 1.0 release retains the tested GPU paths and updates only release packaging, branding, default FFmpeg discovery and cache location.
+
+## Release dependency policy
+
+Every public release must include a prominent direct download link to the compatible pinned patched FFmpeg Master Windows x64 ZIP and its release details, explicitly distinguishing it from unpatched Stable. Record the exact dependency build used for hardware acceptance; do not imply byte-identical hardware acceptance for a different build. The v1.0.0 download recommendation is [FGS FFmpeg Master Windows x64](https://github.com/rampageX/FFmpeg/releases/download/fgs-2026.12.20-tritium/FGS-FFmpeg-Master-Windows-x64-Static.zip) ([release](https://github.com/rampageX/FFmpeg/releases/tag/fgs-2026.12.20-tritium)). Keep the application's ZIP separate from FFmpeg.
+
+## Next milestone
+
+[M3 — mixed input compatibility, SDR output only](M3-INPUT-COMPATIBILITY.md). Planned after v1.0.0 operational stability; not yet implemented.
