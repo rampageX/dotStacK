@@ -22,7 +22,7 @@ extern int32_t stack_path(uint32_t,const char*);
 typedef struct{
  cui_app *app; snapshot s;
  uint32_t serial,selected; cui_texture tex;
- char rect[4][24],crop[4][24],trim[3][24],width[24],height[24],margin[24],gap[24],qp[24],fpsn[24],fpsd[24],duration[24],bg[3][24];
+ char rect[4][24],crop[4][24],trim[3][24],width[24],height[24],margin[24],gap[24],qp[24],fpsn[24],fpsd[24],duration[24],hex[24]; cui_color gap_color;
  int preset,codec,audio,main,fit,eof,policy,swap;
  float time,source_time,wheel; cui_rect board; int dragging,axis; uint32_t edge; float mx,my; uint32_t orig[4]; bool first;
 } window;
@@ -39,7 +39,8 @@ static void number(char *dst,int64_t n){snprintf(dst,24,"%lld",(long long)n);}
 static void fields(window *w){
  snapshot *s=&w->s;unsigned i=s->selected;
  for(int j=0;j<4;j++){number(w->rect[j],s->rects[i][j]);number(w->crop[j],s->crop[j]);}
- for(int j=0;j<3;j++){number(w->trim[j],s->trim[j]);number(w->bg[j],s->bg[j]);}
+ for(int j=0;j<3;j++)number(w->trim[j],s->trim[j]);
+ w->gap_color=(cui_color){(uint8_t)s->bg[0],(uint8_t)s->bg[1],(uint8_t)s->bg[2],255};snprintf(w->hex,24,"%02X%02X%02X",w->gap_color.r,w->gap_color.g,w->gap_color.b);
  number(w->width,s->w);number(w->height,s->h);number(w->qp,s->qp);number(w->fpsn,s->fps[0]);number(w->fpsd,s->fps[1]);number(w->duration,s->duration);
  if(s->preset<12)w->preset=s->preset;number(w->margin,s->margin);number(w->gap,s->gap);w->fit=s->fit;w->eof=s->eof;w->codec=s->codec;w->main=s->main_slot;w->audio=s->audio_slot+1;w->policy=s->policy;
 }
@@ -68,7 +69,7 @@ static bool crop_input_hook(cui_ctx *ui,const cui_input_event *event,void *data)
 }
 static void paint(cui_ctx *ui,cui_rect area,void *data){
  window *w=*(window**)data;snapshot *s=&w->s;uint32_t bw=s->view?s->media[0]:s->w,bh=s->view?s->media[1]:s->h;cui_rect r=board_rect(area,bw,bh);w->board=r;if(r.w<=0)return;
- cui_draw_rect(ui,r,CUI_CORNERS(0),CUI_RGBA(0x090a0cff));if(w->tex)cui_draw_image(ui,w->tex,r,(cui_rect){0,0,1,1},CUI_CORNERS(0),CUI_RGBA(0xffffffff));
+ cui_draw_rect(ui,r,CUI_CORNERS(0),s->view?CUI_RGBA(0x090a0cff):(cui_color){(uint8_t)s->bg[0],(uint8_t)s->bg[1],(uint8_t)s->bg[2],255});if(w->tex)cui_draw_image(ui,w->tex,r,(cui_rect){0,0,1,1},CUI_CORNERS(0),CUI_RGBA(0xffffffff));
  if(s->view){
   uint32_t *p=s->crop;float x=p[0],y=p[1],cw=p[2],ch=p[3];
   if(w->dragging==3){cui_vec2 m=cui_mouse_pos(ui);float px=fminf(bw,fmaxf(0,(m.x-r.x)*bw/r.w)),py=fminf(bh,fmaxf(0,(m.y-r.y)*bh/r.h));x=fminf(w->mx,px);y=fminf(w->my,py);cw=fabsf(px-w->mx);ch=fabsf(py-w->my);}
@@ -79,7 +80,7 @@ static void paint(cui_ctx *ui,cui_rect area,void *data){
   return;
  }
  for(unsigned i=0;i<s->count;i++){uint32_t *p=s->rects[i];cui_rect box={r.x+r.w*p[0]/s->w,r.y+r.h*p[1]/s->h,r.w*p[2]/s->w,r.h*p[3]/s->h};
-  if(!w->tex||!s->occupied[i])cui_draw_rect(ui,box,CUI_CORNERS(0),s->occupied[i]?CUI_RGBA(0x35475aff):CUI_RGBA(0x23272eff));
+  if(!w->tex)cui_draw_rect(ui,box,CUI_CORNERS(0),s->occupied[i]?CUI_RGBA(0x35475aff):CUI_RGBA(0x23272eff));
   cui_draw_rect_border(ui,box,CUI_CORNERS(0),CUI_RGBA(0x00000000),i==s->selected?CUI_RGBA(0x74b8ffff):CUI_RGBA(0x9da9b8aa),i==s->selected?2:1);
   cui_draw_text(ui,CUI_FONT_MEDIUM,15,(cui_vec2){box.x+8,box.y+8},CUI_RGBA(0xffffffff),letters[i],1);
  }
@@ -140,14 +141,28 @@ static void frame(cui_ctx *ui,void *data){
   }
   cui_row(ui,.width=CUI_FILL,.gap=8){
    cui_select(ui,"preset",presets,12,&w->preset,.width=CUI_FILL);
-   cui_input(ui,"margin",w->margin,24,.width=CUI_PX(65),.suffix="Margin");
-   cui_input(ui,"gap",w->gap,24,.width=CUI_PX(65),.suffix="Gap");
-   if(cui_button(ui,"Apply preset",.disabled=s->busy))stack_action(2,w->preset,num(w->margin),num(w->gap),0);
+   if(cui_button(ui,"Apply preset",.disabled=s->busy))stack_action(2,w->preset,s->margin,s->gap,0);
    cui_input(ui,"canvasW",w->width,24,.width=CUI_PX(65));
    cui_input(ui,"canvasH",w->height,24,.width=CUI_PX(65));
    if(cui_button(ui,"Resize",.disabled=s->busy))stack_action(3,num(w->width),num(w->height),0,0);
    if(cui_button(ui,"Undo",.disabled=s->busy))stack_action(13,0,0,0,0);
    if(cui_button(ui,"Redo",.disabled=s->busy))stack_action(14,0,0,0,0);
+  }
+  cui_row(ui,.width=CUI_FILL,.gap=8){
+   cui_text(ui,"Spacing (px)",.color=CUI_COLOR_TEXT_SECONDARY);
+   cui_input(ui,"margin",w->margin,24,.width=CUI_PX(88),.suffix="Margin");
+   cui_input(ui,"gap",w->gap,24,.width=CUI_PX(88),.suffix="Gap");
+   if(cui_button(ui,"Apply spacing",.disabled=s->busy))stack_action(20,num(w->margin),num(w->gap),0,0);
+   cui_text(ui,"Gap / margin color",.color=CUI_COLOR_TEXT_SECONDARY);
+   cui_disabled_scope(ui,s->busy){
+    if(cui_color_picker(ui,"gap-color",&w->gap_color))snprintf(w->hex,24,"%02X%02X%02X",w->gap_color.r,w->gap_color.g,w->gap_color.b);
+    cui_input(ui,"hex",w->hex,24,.width=CUI_PX(96),.prefix="#");
+   }
+   if(cui_button(ui,"Apply color",.disabled=s->busy)){
+    const char *h=w->hex;if(*h=='#')h++;char *end;unsigned long rgb=strtoul(h,&end,16);
+    if(strlen(h)!=6||strspn(h,"0123456789abcdefABCDEF")!=6||*end)stack_action(10,-1,-1,-1,0);
+    else stack_action(10,(rgb>>16)&255,(rgb>>8)&255,rgb&255,0);
+   }
   }
   cui_row(ui,.width=CUI_FILL,.height=CUI_FILL,.gap=10){
    cui_column(ui,.width=CUI_FILL,.height=CUI_FILL,.gap=5){
@@ -195,8 +210,6 @@ static void frame(cui_ctx *ui,void *data){
      cui_row(ui,.width=CUI_FILL,.gap=4){cui_input(ui,"fpsn",w->fpsn,24,.width=CUI_FILL);cui_input(ui,"fpsd",w->fpsd,24,.width=CUI_FILL);cui_input(ui,"duration",w->duration,24,.width=CUI_FILL);}
      cui_select(ui,"duration policy",policies,2,&w->policy,.width=CUI_FILL);
      if(cui_button(ui,"Apply timing",.disabled=s->busy))stack_action(9,num(w->fpsn),num(w->fpsd),num(w->duration),w->policy);
-     cui_row(ui,.width=CUI_FILL,.gap=4){cui_input(ui,"R",w->bg[0],24,.width=CUI_FILL,.suffix="R");cui_input(ui,"G",w->bg[1],24,.width=CUI_FILL,.suffix="G");cui_input(ui,"B",w->bg[2],24,.width=CUI_FILL,.suffix="B");}
-     if(cui_button(ui,"Apply background",.disabled=s->busy))stack_action(10,num(w->bg[0]),num(w->bg[1]),num(w->bg[2]),0);
      cui_text(ui,s->notes,.width=CUI_FILL,.color=CUI_COLOR_TEXT_SECONDARY);
     }
    }

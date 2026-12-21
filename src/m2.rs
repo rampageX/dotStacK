@@ -14,7 +14,7 @@ pub fn preview_plan(p:&Project,info:&[MediaInfo],frame:u32,out:&Path)->Result<Pr
 /// Contiguous exact CFR preview frames; one bounded transfer per frame, at most five frames.
 pub fn preview_window_plan(p:&Project,info:&[MediaInfo],frame:u32,window:u32,out:&Path)->Result<PreviewPlan>{
     let mut p=p.clone();p.export.audio_slot=None;
-    let plan=p.plan(info,out)?;
+    let plan=m2_export_plan(&p,info,out)?;
     let (w,h)=preview_size(plan.width,plan.height);
     let frame=frame.min(plan.frames-1);
     let count=window.clamp(1,5).min(plan.frames);
@@ -27,6 +27,21 @@ pub fn preview_window_plan(p:&Project,info:&[MediaInfo],frame:u32,window:u32,out
     argv.truncate(pos);
     argv.extend(["-filter_complex".into(),graph,"-map".into(),"[pv]".into(),"-an".into(),"-frames:v".into(),count.to_string(),"-c:v".into(),"rawvideo".into(),"-threads:v".into(),"1".into(),"-fps_mode".into(),"passthrough".into(),"-pix_fmt".into(),"rgba".into(),"-f".into(),"rawvideo".into(),out.to_str().ok_or("non-Unicode preview path")?.into()]);
     Ok(PreviewPlan{argv,width:w,height:h,frame,first,count})
+}
+/// Preserve the accepted M1 planner; M2 explicitly converts its tiny colored temporal
+/// anchor from RGB to limited BT.709 instead of tagging an implicit YUV conversion.
+pub fn m2_export_plan(p:&Project,info:&[MediaInfo],out:&Path)->Result<Plan>{
+    let mut plan=p.plan(info,out)?;
+    if p.export.background!=[0,0,0] {
+        let [r,g,b]=p.export.background;
+        let prefix=format!("color=c=0x{r:02x}{g:02x}{b:02x}:s=2x2:r=");
+        for arg in &mut plan.argv {
+            if arg.starts_with(&prefix){
+                arg.push_str(",format=rgb24,scale=out_color_matrix=bt709:out_range=tv,format=p010le");
+            }
+        }
+    }
+    Ok(plan)
 }
 /// Parse only a complete FFmpeg progress line, never report 100% until verification.
 pub fn export_progress(log:&str,total:u32)->Option<u32>{
@@ -104,6 +119,50 @@ pub fn validate_rects(rects:&[PixelRect],w:u32,h:u32)->Result<()> {
         if rects[..i].iter().any(|b|r.x<b.x+b.w&&b.x<r.x+r.w&&r.y<b.y+b.h&&b.y<r.y+r.h){return Err("rectangles overlap".into())}
     } Ok(())
 }
+/// Exact preset spacing when untouched, otherwise apply deltas to the edited
+/// rectangles, retaining independent split positions and existing custom gaps.
+pub fn spacing_layout(rects:&[PixelRect],canvas:(u32,u32),preset:Option<Preset>,old:(u32,u32),new:(u32,u32))->Result<Vec<PixelRect>>{
+    validate_rects(rects,canvas.0,canvas.1)?;
+    let (om,og)=old;let (nm,ng)=new;
+    if [om,og,nm,ng].iter().any(|v|*v>8192||v%2!=0) || nm*2>=canvas.0.min(canvas.1){return Err("Margin and gap must be even pixels and fit the canvas".into())}
+    if let Some(p)=preset{
+        if preset_layout(p,canvas.0,canvas.1,om,og).is_ok_and(|v|v==rects){
+            return preset_layout(p,canvas.0,canvas.1,nm,ng)
+        }
+    }
+    if old==new{return Ok(rects.to_vec())}
+    // Split the gap into even edge insets; their sum is exactly the requested gap.
+    let half=|g:u32| (g/2)&!1;
+    let left=i64::from(half(ng))-i64::from(half(og));
+    let right=i64::from(ng-half(ng))-i64::from(og-half(og));
+    let edges=|a:u32,b:u32,size:u32|->Result<(u32,u32)>{
+        let start=if a==om{i64::from(nm)}else{i64::from(a)+left};
+        let end=if b.checked_add(om)==Some(size){i64::from(size)-i64::from(nm)}else{i64::from(b)-right};
+        if start<i64::from(nm)||end>i64::from(size)-i64::from(nm)||end-start<2 {
+            return Err("Spacing does not fit edited rectangles; adjust rectangle or reduce spacing".into())
+        }
+        Ok((start as u32,end as u32))
+    };
+    let mut result=Vec::new();
+    for r in rects{
+        let (x,xx)=edges(r.x,r.x+r.w,canvas.0)?;
+        let (y,yy)=edges(r.y,r.y+r.h,canvas.1)?;
+        result.push(PixelRect::new(x,y,xx-x,yy-y));
+    }
+    validate_rects(&result,canvas.0,canvas.1)?;Ok(result)
+}
+/// Resize a custom layout on the zero-spacing grid so the committed pixel gap
+/// and margin stay fixed rather than being scaled with resolution.
+pub fn resize_spaced(rects:&[PixelRect],old:(u32,u32),new:(u32,u32),preset:Option<Preset>,spacing:(u32,u32))->Result<Vec<PixelRect>>{
+    if let Some(p)=preset{
+        if preset_layout(p,old.0,old.1,spacing.0,spacing.1).is_ok_and(|v|v==rects){
+            return preset_layout(p,new.0,new.1,spacing.0,spacing.1)
+        }
+    }
+    let logical=spacing_layout(rects,old,None,spacing,(0,0))?;
+    let resized=resize_rects(&logical,old,new)?;
+    spacing_layout(&resized,new,None,(0,0),spacing)
+}
 /// Crop translation and centered zoom on the same even-coordinate grid as export.
 pub fn adjust_crop(r:PixelRect,w:u32,h:u32,dx:i64,dy:i64,steps:i64)->Result<PixelRect>{
     validate_rects(&[r],w,h)?;
@@ -145,6 +204,29 @@ pub fn move_shared_edge(rects:&[PixelRect],canvas:(u32,u32),edge:i64,new:i64,ver
     if !found{return Err("no matching split".into())}
     validate_rects(&updated,canvas.0,canvas.1)?;Ok(updated)
 }
+/// Move both sides of an existing split together, retaining the configured gap.
+pub fn move_spaced_edge(rects:&[PixelRect],canvas:(u32,u32),selected:usize,edge:i64,new:i64,vertical:bool,gap:u32)->Result<Vec<PixelRect>>{
+    if gap==0{return move_shared_edge(rects,canvas,edge,new,vertical)}
+    validate_rects(rects,canvas.0,canvas.1)?;
+    let r=rects.get(selected).ok_or("Invalid selected slot")?;
+    let (a,b)=if vertical{(r.y,r.y+r.h)}else{(r.x,r.x+r.w)};
+    let start=edge==i64::from(a);
+    if !start&&edge!=i64::from(b){return Err("Invalid split edge".into())}
+    let other=if start{edge-i64::from(gap)}else{edge+i64::from(gap)};
+    let delta=new-edge;
+    let limit=i64::from(if vertical{canvas.1}else{canvas.0});
+    if new<=0||new>=limit||new%2!=0{return Err("Invalid split coordinate".into())}
+    let mut updated=rects.to_vec();
+    for r in &mut updated{
+        let (pos,len)=if vertical{(&mut r.y,&mut r.h)}else{(&mut r.x,&mut r.w)};
+        let lo=i64::from(*pos);let hi=lo+i64::from(*len);
+        let l=if lo==edge||(!start&&lo==other){lo+delta}else{lo};
+        let h=if hi==edge||(start&&hi==other){hi+delta}else{hi};
+        if l<0||h>limit||h-l<2{return Err("Split crosses rectangle boundary".into())}
+        *pos=l as u32;*len=(h-l) as u32;
+    }
+    validate_rects(&updated,canvas.0,canvas.1)?;Ok(updated)
+}
 /// A real one-frame CUDA NVENC capability probe, not an encoder-list check.
 pub fn capability_args(enc:Encoder)->Vec<String>{
     let pix=if enc==Encoder::H264{"nv12"}else{"p010le"};
@@ -157,6 +239,35 @@ mod tests{
     #[test]fn bounded_preview_size(){assert_eq!(preview_size(3840,2160),(960,540));assert_eq!(preview_size(1080,1920),(540,960));assert_eq!(preview_size(640,480),(640,480));}
     #[test]fn all_presets_rescale_without_overlap(){for p in PRESETS{let r=preset_layout(p,1920,1080,0,0).unwrap();validate_rects(&r,1920,1080).unwrap();resize_rects(&r,(1920,1080),(1080,1920)).unwrap();}}
     #[test]fn shared_grid_split(){let r=preset_layout(Preset::Grid4,1920,1080,0,0).unwrap();let next=move_shared_edge(&r,(1920,1080),960,800,false).unwrap();assert_eq!(next[0],PixelRect::new(0,0,800,540));assert_eq!(next[1],PixelRect::new(800,0,1120,540));assert_eq!(next[2],PixelRect::new(0,540,800,540));assert_eq!(next[3],PixelRect::new(800,540,1120,540));assert!(move_shared_edge(&r,(1920,1080),960,-2,false).is_err());assert!(move_shared_edge(&r,(1920,1080),960,801,false).is_err());}
+    #[test]fn independent_spacing_and_resize(){
+        for p in PRESETS{
+            let r=preset_layout(p,1920,1080,0,0).unwrap();
+            let spaced=spacing_layout(&r,(1920,1080),Some(p),(0,0),(16,22)).unwrap();
+            assert_eq!(spaced,preset_layout(p,1920,1080,16,22).unwrap());
+            assert_eq!(resize_spaced(&spaced,(1920,1080),(1280,720),Some(p),(16,22)).unwrap(),preset_layout(p,1280,720,16,22).unwrap());
+            assert_eq!(spacing_layout(&spaced,(1920,1080),Some(p),(16,22),(0,0)).unwrap(),r);
+        }
+        let r=vec![PixelRect::new(0,0,800,1080),PixelRect::new(800,0,1120,1080)];
+        let spaced=spacing_layout(&r,(1920,1080),Some(Preset::Horizontal2),(0,0),(16,22)).unwrap();
+        assert_eq!(spaced,vec![PixelRect::new(16,16,772,1048),PixelRect::new(810,16,1094,1048)]);
+        assert_eq!(spacing_layout(&spaced,(1920,1080),None,(16,22),(0,0)).unwrap(),r);
+        assert!(spacing_layout(&r,(1920,1080),None,(0,0),(16,23)).is_err());
+        assert!(spacing_layout(&r,(1920,1080),None,(0,0),(16,2000)).is_err());
+        let resized=resize_spaced(&spaced,(1920,1080),(1280,720),None,(16,22)).unwrap();
+        assert_eq!(resized[1].x-resized[0].x-resized[0].w,22);
+        assert_eq!(resized[0].x,16);
+    }
+    #[test]fn spaced_shared_split_preserves_gap(){
+        let r=preset_layout(Preset::Grid4,960,540,16,24).unwrap();
+        let edge=i64::from(r[0].x+r[0].w);
+        let moved=move_spaced_edge(&r,(960,540),0,edge,edge-40,false,24).unwrap();
+        for (a,b) in [(0,1),(2,3)]{
+            assert_eq!(moved[b].x-(moved[a].x+moved[a].w),24);
+            assert_eq!(moved[a].w,r[a].w-40);
+        }
+        assert_eq!(move_spaced_edge(&moved,(960,540),1,i64::from(moved[1].x),i64::from(r[1].x),false,24).unwrap(),r);
+        assert!(move_spaced_edge(&r,(960,540),0,edge,10,false,24).is_err());
+    }
     #[test]fn capability_uses_same_device_and_depth(){for enc in [Encoder::H264,Encoder::Hevc,Encoder::Av1]{let a=capability_args(enc);assert!(a.contains(&NVIDIA_VULKAN_DEVICE.to_string()));assert!(a.contains(&CUDA_FROM_VULKAN.to_string()));assert!(a.contains(&enc.name().to_string()));assert!(a.contains(&format!("format={},hwupload",if enc==Encoder::H264{"nv12"}else{"p010le"})));assert!(!a.iter().any(|s|s.contains("hwdownload")));}}
     #[test]fn strict_and_source_view(){
         let src=Source{path:"sample.mp4".into(),kind:MediaKind::Video};
@@ -173,7 +284,19 @@ mod tests{
         assert!(!p.plan(&[info.clone()],Path::new("x.mp4")).unwrap().argv.contains(&"-xerror".into()));
         let l="[av1] Failed setup for format cuda: hwaccel initialisation returned error.\n[vist#0:0/av1 @ 00] Requested hwaccel output format 'cuda' not available";
         assert!(decoder_error(l,&p,&[info.clone()]).unwrap().contains("input 1 (av1, sample.mp4)"));
-        assert!(decoder_error("NVENC failed",&p,&[info]).is_none());
+        assert!(decoder_error("NVENC failed",&p,&[info.clone()]).is_none());
+        let mut colored=p.clone();colored.export.background=[48,112,192];
+        colored.slots[0].offset_ms=500;colored.export.duration_ms=Some(2000);
+        let old=colored.plan(&[info.clone()],Path::new("x.mp4")).unwrap();
+        let gpu=m2_export_plan(&colored,&[info.clone()],Path::new("x.mp4")).unwrap();
+        assert_eq!(gpu.graph,old.graph);
+        assert!(gpu.graph.contains("fillcolor=0x3070c0"));
+        assert!(gpu.argv.iter().any(|a|a.starts_with("color=c=0x3070c0:s=2x2:")&&a.contains("format=rgb24,scale=out_color_matrix=bt709:out_range=tv,format=p010le")));
+        assert!(!old.argv.iter().any(|a|a.contains("scale=out_color_matrix=bt709")));
+        assert!(!gpu.graph.contains("hwdownload"));
+        let preview=preview_plan(&colored,&[info],0,Path::new("out.rgba")).unwrap();
+        assert!(preview.argv.iter().any(|a|a.contains("scale=out_color_matrix=bt709:out_range=tv")));
+        assert_eq!(preview.argv.iter().find(|a|a.contains("hwdownload")).unwrap().matches("hwdownload").count(),1);
     }
     #[test]fn crop_adjustment_is_even_and_clamped(){
         let r=PixelRect::new(0,0,1920,1080);
