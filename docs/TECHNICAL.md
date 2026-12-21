@@ -53,7 +53,7 @@ M2 Test 18 (`03a0f3d8868ed6d5f894668eeb56d2087c7c98e3`) was accepted by the oper
 
 ## Release dependency policy
 
-Every public release must include a prominent direct download link to the compatible pinned patched FFmpeg Master Windows x64 ZIP and its release details, explicitly distinguishing it from unpatched Stable. Record the exact dependency build used for hardware acceptance; do not imply byte-identical hardware acceptance for a different build. The v1.0.0 download recommendation is [FGS FFmpeg Master Windows x64](https://github.com/rampageX/FFmpeg/releases/download/fgs-2026.12.20-tritium/FGS-FFmpeg-Master-Windows-x64-Static.zip) ([release](https://github.com/rampageX/FFmpeg/releases/tag/fgs-2026.12.20-tritium)). Keep the application's ZIP separate from FFmpeg.
+Every public release must include a prominent direct download link to the compatible pinned patched FFmpeg Master Windows x64 ZIP and its release details, explicitly distinguishing it from unpatched Stable. Record the exact dependency build used for hardware acceptance; do not imply byte-identical hardware acceptance for a different build. The v1.0.x download recommendation is [FGS FFmpeg Master Windows x64](https://github.com/rampageX/FFmpeg/releases/download/fgs-2026.12.20-tritium/FGS-FFmpeg-Master-Windows-x64-Static.zip) ([release](https://github.com/rampageX/FFmpeg/releases/tag/fgs-2026.12.20-tritium)). Keep the application's ZIP separate from FFmpeg.
 
 ## Next milestone
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.1 — 2026-12-21
+
+- Report NVENC cache hits, successful portable writes and reasons for missing cache.
+- Avoid creating session folders on idle launches or normal cache hits. Actual work logs are grouped under the portable `logs` directory.
+- Disable automatic session ZIPs in ordinary use; explicit diagnostics and GPU selftests retain their report ZIPs.
+- Keep the patched FFmpeg Master direct download link in release notes and documentation.
+- No changes to GPU composition, preview or export graphs.
+
 ## 1.0.0 — 2026-12-21
 
 First stable release, based on the accepted M2 Test 18.
