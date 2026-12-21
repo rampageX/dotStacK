@@ -1,5 +1,6 @@
 #ifndef DOTSTACK_INSPECTOR_LAYOUT_H
 #define DOTSTACK_INSPECTOR_LAYOUT_H
+#include <stdbool.h>
 /* Logical pixels. Reserve the overlay scrollbar gutter inside the inspector. */
 #define WORKSPACE_PAD 12.0f
 #define WORKSPACE_DIVIDER 10.0f
@@ -32,6 +33,10 @@ static float inspector_ratio_from_divider(float viewport_width,float divider_cen
     if(available<=0)return INSPECTOR_DEFAULT_RATIO;
     float desired=viewport_width-WORKSPACE_PAD-WORKSPACE_DIVIDER/2-divider_center;
     return inspector_width(viewport_width,desired/available)/available;
+}
+/* CUI canvas pressed remains true while captured. Preserve the initial grab offset. */
+static void inspector_split_press(bool *dragging,float *grab,float mouse_x,float center,bool pressed,bool down) {
+    if(!*dragging&&pressed&&down){*dragging=true;*grab=mouse_x-center;}
 }
 static int inspector_groups(float panel_width) {
     return panel_width>=INSPECTOR_WIDE_THRESHOLD?2:1;

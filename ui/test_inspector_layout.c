@@ -31,5 +31,11 @@ int main(void) {
     assert(inspector_groups(inspector_width(3840,INSPECTOR_DEFAULT_RATIO))==2);
     assert(inspector_width(950,inspector_ratio_from_divider(950,-1000))==workspace_available(950)-PREVIEW_MIN_WIDTH);
     assert(inspector_width(950,inspector_ratio_from_divider(950,2000))==INSPECTOR_MIN_WIDTH);
+    bool dragging=false;float grab=0;
+    inspector_split_press(&dragging,&grab,2529,2529,true,true);
+    assert(dragging&&grab==0);
+    inspector_split_press(&dragging,&grab,2229,2529,true,true);
+    assert(dragging&&grab==0);
+    assert(inspector_width(3840,inspector_ratio_from_divider(3840,2229-grab))>1500);
     return 0;
 }

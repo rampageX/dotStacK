@@ -297,9 +297,7 @@ static void frame_body(cui_ctx *ui,void *data){
    window *split_ptr=w;
    cui_canvas_result divider=cui_canvas(ui,"inspector-divider",CUI_PX(WORKSPACE_DIVIDER),CUI_FILL,paint_splitter,&split_ptr,sizeof(split_ptr));
    w->split_hover=divider.hovered;
-   if(divider.pressed&&cui_mouse_down(ui,CUI_MOUSE_LEFT)){
-    w->split_drag=true;w->split_grab=cui_mouse_pos(ui).x-(divider.rect.x+divider.rect.w/2);
-   }
+   inspector_split_press(&w->split_drag,&w->split_grab,cui_mouse_pos(ui).x,divider.rect.x+divider.rect.w/2,divider.pressed,cui_mouse_down(ui,CUI_MOUSE_LEFT));
    if(w->split_drag||w->split_hover)cui_set_cursor(ui,CUI_CURSOR_RESIZE_EW);
    cui_column(ui,.width=CUI_PX(panel),.height=CUI_FILL,.gap=5){
     cui_tabs(ui,"inspector-tabs",tabs,2,&w->tab,.variant=CUI_TABS_PILL,.full_width=true);
