@@ -16,10 +16,34 @@ pub fn preview_plan(p:&Project,info:&[MediaInfo],frame:u32,out:&Path)->Result<Pr
     // Same full-resolution libplacebo graph, same CFR frame index, then one bounded readback.
     let graph=format!("{};[v]trim=start_frame={frame}:end_frame={},scale_cuda=w={w}:h={h}:format=nv12:passthrough=0,hwdownload,format=nv12,scale=in_color_matrix=bt709:in_range=tv:out_range=pc,format=rgba[pv]",plan.graph,frame+1);
     let mut argv=plan.argv;
+    strict_gpu_args(&mut argv);
     let pos=argv.iter().position(|s|s=="-filter_complex").ok_or("missing GPU graph")?;
     argv.truncate(pos);
     argv.extend(["-filter_complex".into(),graph,"-map".into(),"[pv]".into(),"-an".into(),"-frames:v".into(),"1".into(),"-c:v".into(),"rawvideo".into(),"-threads:v".into(),"1".into(),"-fps_mode".into(),"passthrough".into(),"-pix_fmt".into(),"rgba".into(),"-f".into(),"rawvideo".into(),out.to_str().ok_or("non-Unicode preview path")?.into()]);
     Ok(PreviewPlan{argv,width:w,height:h,frame})
+}
+/// M2 production processes stop on the first FFmpeg error; leave M1 CLI plans unchanged.
+pub fn strict_gpu_args(argv:&mut Vec<String>){
+    if !argv.iter().any(|v|v=="-xerror"){argv.insert(0,"-xerror".into());}
+}
+/// Identify a GPU-decoder initialization error, not a generic encode/filter failure.
+pub fn decoder_error(log:&str,p:&Project,info:&[MediaInfo])->Option<String>{
+    if !log.contains("Failed setup for format cuda") && !log.contains("Requested hwaccel output format 'cuda' not available"){return None}
+    let source=log.lines().find_map(|line|{
+        if !line.contains("Requested hwaccel output format 'cuda' not available"){return None}
+        line.split_once("[vist#")?.1.split_once(':')?.0.parse::<usize>().ok()
+    }).and_then(|i|p.slots.get(i).map(|slot|(i,slot.source)));
+    let detail=if let Some((i,src))=source{
+        format!("input {} ({}, {})",i+1,info[src].codec,p.sources[src].path.file_name().unwrap_or_default().to_string_lossy())
+    }else{"one or more video inputs (see decoder log)".into()};
+    Some(format!("CUDA/NVDEC decode unavailable for {detail}. Selected GPU/driver does not support this source or initialization failed. No CPU fallback."))
+}
+/// Independent full-source display, with no project crop or layout/timing applied.
+pub fn source_view_project(source:&Source,info:&MediaInfo)->Result<Project>{
+    let (w,h,_)=display_geometry(info)?;
+    let video=source.kind==MediaKind::Video;
+    let p=Project{version:1,sources:vec![source.clone()],slots:vec![Slot{source:0,rect:PixelRect::new(0,0,w,h),crop:None,fit:Fit::Contain,in_ms:0,out_ms:None,offset_ms:0,end_policy:EndPolicy::Background}],export:ExportSettings{width:w,height:h,encoder:Encoder::Hevc,fps:if video{None}else{Some(Rate{num:30,den:1})},duration_ms:if video{None}else{Some(1000)},duration_policy:DurationPolicy::Shortest,main_slot:0,qp:22,audio_slot:None,background:[0,0,0]}};
+    p.validate_layout()?;Ok(p)
 }
 pub fn validate_rects(rects:&[PixelRect],w:u32,h:u32)->Result<()> {
     if w<2||h<2||w>8192||h>8192||w%2!=0||h%2!=0{return Err("invalid even canvas".into())}
@@ -63,5 +87,17 @@ mod tests{
     #[test]fn all_presets_rescale_without_overlap(){for p in PRESETS{let r=preset_layout(p,1920,1080,0,0).unwrap();validate_rects(&r,1920,1080).unwrap();resize_rects(&r,(1920,1080),(1080,1920)).unwrap();}}
     #[test]fn shared_grid_split(){let r=preset_layout(Preset::Grid4,1920,1080,0,0).unwrap();let next=move_shared_edge(&r,(1920,1080),960,800,false).unwrap();assert_eq!(next[0],PixelRect::new(0,0,800,540));assert_eq!(next[1],PixelRect::new(800,0,1120,540));assert_eq!(next[2],PixelRect::new(0,540,800,540));assert_eq!(next[3],PixelRect::new(800,540,1120,540));assert!(move_shared_edge(&r,(1920,1080),960,-2,false).is_err());assert!(move_shared_edge(&r,(1920,1080),960,801,false).is_err());}
     #[test]fn capability_uses_same_device_and_depth(){for enc in [Encoder::H264,Encoder::Hevc,Encoder::Av1]{let a=capability_args(enc);assert!(a.contains(&NVIDIA_VULKAN_DEVICE.to_string()));assert!(a.contains(&CUDA_FROM_VULKAN.to_string()));assert!(a.contains(&enc.name().to_string()));assert!(a.contains(&format!("format={},hwupload",if enc==Encoder::H264{"nv12"}else{"p010le"})));assert!(!a.iter().any(|s|s.contains("hwdownload")));}}
+    #[test]fn strict_and_source_view(){
+        let src=Source{path:"sample.mp4".into(),kind:MediaKind::Video};
+        let info=MediaInfo{width:640,height:480,duration_ms:Some(2000),fps:Some(Rate{num:30,den:1}),sar:"1:1".into(),rotation:0,transfer:"bt709".into(),colorspace:"bt709".into(),primaries:"bt709".into(),range:"tv".into(),codec:"av1".into(),attached_picture:false,alpha:false,audio_start_ms:None,video_start_ms:0};
+        let p=source_view_project(&src,&info).unwrap();
+        let plan=preview_plan(&p,&[info.clone()],0,Path::new("x.rgba")).unwrap();
+        assert_eq!((plan.width,plan.height),(640,480));
+        assert_eq!(plan.argv.iter().filter(|a|a.as_str()=="-xerror").count(),1);
+        assert!(!p.plan(&[info.clone()],Path::new("x.mp4")).unwrap().argv.contains(&"-xerror".into()));
+        let l="[av1] Failed setup for format cuda: hwaccel initialisation returned error.\n[vist#0:0/av1 @ 00] Requested hwaccel output format 'cuda' not available";
+        assert!(decoder_error(l,&p,&[info.clone()]).unwrap().contains("input 1 (av1, sample.mp4)"));
+        assert!(decoder_error("NVENC failed",&p,&[info]).is_none());
+    }
     #[test]fn invalid_edit(){assert!(validate_rects(&[PixelRect::new(0,0,960,1080),PixelRect::new(958,0,960,1080)],1920,1080).is_err());}
 }
