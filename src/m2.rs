@@ -321,6 +321,27 @@ mod tests{
         assert_eq!(resized[1].x-resized[0].x-resized[0].w,22);
         assert_eq!(resized[0].x,16);
     }
+    #[test]fn three_columns_middle_grows_both_directions(){
+        for (margin,gap) in [(0,0),(20,10),(20,24)]{
+            let canvas=(1920,1080);let r=preset_layout(Preset::Horizontal3,canvas.0,canvas.1,margin,gap).unwrap();
+            let left=i64::from(r[1].x);
+            let a=move_spaced_edge(&r,canvas,1,left,left-100,false,gap).unwrap();
+            let right=i64::from(a[1].x+a[1].w);
+            let b=move_spaced_edge(&a,canvas,1,right,right+100,false,gap).unwrap();
+            assert_eq!(b[1].w,r[1].w+200);
+            assert_eq!(b[0].w,r[0].w-100);assert_eq!(b[2].w,r[2].w-100);
+            assert_eq!(b[1].x-b[0].x-b[0].w,gap);assert_eq!(b[2].x-b[1].x-b[1].w,gap);
+            assert_eq!(b[0].x,margin);assert_eq!(b[2].x+b[2].w,canvas.0-margin);
+            let c=move_spaced_edge(&b,canvas,1,right+100,right,false,gap).unwrap();
+            assert_eq!(move_spaced_edge(&c,canvas,1,left-100,left,false,gap).unwrap(),r);
+        }
+    }
+    #[test]fn middle_expands_into_manually_created_blank_space(){
+        let r=vec![PixelRect::new(0,0,600,1080),PixelRect::new(700,0,500,1080),PixelRect::new(1300,0,620,1080)];
+        let a=move_spaced_edge(&r,(1920,1080),1,700,600,false,0).unwrap();
+        let b=move_spaced_edge(&a,(1920,1080),1,1200,1300,false,0).unwrap();
+        assert_eq!(b[1],PixelRect::new(600,0,700,1080));assert_eq!(b[0],r[0]);assert_eq!(b[2],r[2]);
+    }
     #[test]fn spaced_shared_split_preserves_gap(){
         let r=preset_layout(Preset::Grid4,960,540,16,24).unwrap();
         let edge=i64::from(r[0].x+r[0].w);

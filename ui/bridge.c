@@ -34,7 +34,7 @@ typedef struct{
  preview_seek seek; spacing_request spacing; int32_t placement[6]; uint32_t committed_margin,committed_gap; bool refresh_spacing; char drops[4][32768]; int first_drop; bool rectangle_open,crop_open,time_open,technical_open;
  char rect[4][24],crop[4][24],trim[3][24],width[24],height[24],margin[24],gap[24],qp[24],fpsn[24],fpsd[24],duration[24],hex[24]; cui_color gap_color;
  int preset,codec,main,fit,eof,policy,swap,tab,fps_mode;
- float time,source_time,wheel,split_ratio,split_grab; bool split_drag,split_hover; cui_rect board; int dragging,axis; uint32_t edge; float mx,my; uint32_t orig[4]; bool first;
+ float time,source_time,wheel,split_ratio,split_grab; bool split_drag,split_hover,edge_hot; tile_edge_hit hover_edge; cui_rect board; int dragging,axis; uint32_t edge; float mx,my; uint32_t orig[4]; bool first;
 } window;
 static const char *presets[]={"Single","Left / right","Top / bottom","Three columns","Three rows","Left two / right one","Right two / left one","Top two / bottom one","Bottom two / top one","Four grid","Four columns","Four rows"};
 static const char *codecs[]={"HEVC 10-bit","H.264 8-bit","AV1 10-bit"};
@@ -114,9 +114,22 @@ static void paint(cui_ctx *ui,cui_rect area,void *data){
   cui_draw_rect_border(ui,box,CUI_CORNERS(0),CUI_RGBA(0x00000000),i==s->selected?CUI_RGBA(0x74b8ffff):CUI_RGBA(0x9da9b8aa),i==s->selected?2:1);
   cui_draw_text(ui,CUI_FONT_MEDIUM,15,(cui_vec2){box.x+8,box.y+8},CUI_RGBA(0xffffffff),letters[i],1);
  }
+ if(!s->busy&&(w->dragging==2||w->edge_hot)){
+  int axis=w->dragging==2?w->axis:w->hover_edge.axis;
+  float edge=w->dragging==2?w->edge:w->hover_edge.edge;
+  float size=axis?s->h:s->w,lo=0,hi=axis?s->w:s->h;
+  if(w->dragging==2){
+   cui_vec2 m=cui_mouse_pos(ui);float v=axis?(m.y-r.y)*s->h/r.h-w->my:(m.x-r.x)*s->w/r.w-w->mx;
+   edge=fminf(size,fmaxf(0,edge+(int)v/2*2));
+  }else if(w->hover_edge.slot>=0&&(unsigned)w->hover_edge.slot<s->count){
+   uint32_t *p=s->rects[w->hover_edge.slot];lo=p[1-axis];hi=lo+p[3-axis];
+  }
+  cui_rect guide=axis?(cui_rect){r.x+r.w*lo/s->w,r.y+r.h*edge/size-1,r.w*(hi-lo)/s->w,2}:(cui_rect){r.x+r.w*edge/size-1,r.y+r.h*lo/s->h,2,r.h*(hi-lo)/s->h};
+  cui_draw_rect(ui,guide,CUI_CORNERS(0),CUI_RGBA(0x74b8ffff));
+ }
 }
 static void canvas_input(cui_ctx *ui,window *w,cui_canvas_result result){
- snapshot *s=&w->s;cui_rect r=w->board;if(r.w<=0||s->busy)return;cui_vec2 m=cui_mouse_pos(ui);float px=(m.x-r.x)*s->w/r.w,py=(m.y-r.y)*s->h/r.h;
+ snapshot *s=&w->s;cui_rect r=w->board;w->edge_hot=false;if(r.w<=0||s->busy)return;cui_vec2 m=cui_mouse_pos(ui);float px=(m.x-r.x)*s->w/r.w,py=(m.y-r.y)*s->h/r.h;
  if(s->view){
   uint32_t mw=s->media[0],mh=s->media[1];if(!mw||!mh)return;
   px=fminf(mw,fmaxf(0,(m.x-r.x)*mw/r.w));py=fminf(mh,fmaxf(0,(m.y-r.y)*mh/r.h));
@@ -132,20 +145,22 @@ static void canvas_input(cui_ctx *ui,window *w,cui_canvas_result result){
   }return;
  }
  if(w->dragging==3||w->dragging==4)w->dragging=0;w->wheel=0;
- if(result.hovered&&cui_mouse_clicked(ui,CUI_MOUSE_LEFT)&&px>=0&&py>=0&&px<s->w&&py<s->h){
-  for(unsigned i=0;i<s->count;i++){uint32_t *p=s->rects[i];if(px>=p[0]&&px<p[0]+p[2]&&py>=p[1]&&py<p[1]+p[3]){
-    stack_action(0,i,0,0,0);w->tab=0;w->seek.pending=false;w->dragging=1;w->mx=px;w->my=py;memcpy(w->orig,p,sizeof(w->orig));w->axis=0;
-    float xt=6*s->w/r.w,yt=6*s->h/r.h;
-    if(p[0]>0&&fabsf(px-p[0])<xt){w->dragging=2;w->edge=p[0];}
-    else if(p[0]+p[2]<s->w&&fabsf(px-p[0]-p[2])<xt){w->dragging=2;w->edge=p[0]+p[2];}
-    else if(p[1]>0&&fabsf(py-p[1])<yt){w->dragging=2;w->edge=p[1];w->axis=1;}
-    else if(p[1]+p[3]<s->h&&fabsf(py-p[1]-p[3])<yt){w->dragging=2;w->edge=p[1]+p[3];w->axis=1;}
-    break;
+ tile_edge_hit hit={-1,0,0};
+ if(result.hovered&&!w->dragging)hit=tile_edge_at(s->rects,s->count,s->selected,s->w,s->h,s->margin,s->gap,px,py,8*s->w/r.w,8*s->h/r.h);
+ if(hit.slot>=0){w->edge_hot=true;w->hover_edge=hit;}
+ if(w->dragging==2||hit.slot>=0)cui_set_cursor(ui,(w->dragging==2?w->axis:hit.axis)?CUI_CURSOR_RESIZE_NS:CUI_CURSOR_RESIZE_EW);
+ else if(w->dragging==1)cui_set_cursor(ui,CUI_CURSOR_MOVE);
+ if(!w->dragging&&result.hovered&&cui_mouse_clicked(ui,CUI_MOUSE_LEFT)&&px>=0&&py>=0&&px<s->w&&py<s->h){
+  if(hit.slot>=0){
+   stack_action(0,hit.slot,0,0,0);w->tab=0;w->seek.pending=false;w->dragging=2;w->mx=px;w->my=py;w->axis=hit.axis;w->edge=hit.edge;
+  }else for(unsigned i=0;i<s->count;i++){uint32_t *p=s->rects[i];if(px>=p[0]&&px<p[0]+p[2]&&py>=p[1]&&py<p[1]+p[3]){
+   stack_action(0,i,0,0,0);w->tab=0;w->seek.pending=false;w->dragging=1;w->mx=px;w->my=py;memcpy(w->orig,p,sizeof(w->orig));w->axis=0;break;
   }}
  }
  if(w->dragging&&!cui_mouse_down(ui,CUI_MOUSE_LEFT)){
   int dx=(int)(px-w->mx)/2*2,dy=(int)(py-w->my)/2*2;
-  if(abs(dx)+abs(dy)>2){if(w->dragging==2)stack_action(17,w->edge,(int64_t)w->edge+(w->axis?dy:dx),w->axis,0);else stack_action(4,(int64_t)w->orig[0]+dx,(int64_t)w->orig[1]+dy,w->orig[2],w->orig[3]);}
+  if(w->dragging==2){int delta=w->axis?dy:dx;if(delta)stack_action(17,w->edge,(int64_t)w->edge+delta,w->axis,0);}
+  else if(abs(dx)+abs(dy)>2)stack_action(4,(int64_t)w->orig[0]+dx,(int64_t)w->orig[1]+dy,w->orig[2],w->orig[3]);
   w->dragging=0;
  }
 }
@@ -423,14 +438,14 @@ static void frame_body(cui_ctx *ui,void *data){
   }
  }
  // Coalesce slider movement; at most one GPU operation, newest requested frame wins after worker completion.
- if(spacing_ready(&w->spacing,s->busy)){
+ if(!w->dragging&&spacing_ready(&w->spacing,s->busy)){
   w->spacing.pending=false;w->seek.pending=false;
   if(stack_action(20,w->spacing.margin,w->spacing.gap,0,0)==1)w->refresh_spacing=true;
- }else if(!w->spacing.pending&&seek_ready(&w->seek,s->busy,GetTickCount64())){
+ }else if(!w->dragging&&!w->spacing.pending&&seek_ready(&w->seek,s->busy,GetTickCount64())){
   uint32_t limit=w->seek.source?s->source_max:s->max_frame;
   uint32_t frame=w->seek.frame<limit?w->seek.frame:limit;
   stack_action(w->seek.source?18:11,frame,0,0,0);w->seek.pending=false;
- }else if(!w->spacing.pending&&!s->busy&&!w->seek.pending&&s->initial&&s->pending_thumbs&&w->first_drop<0)stack_action(22,0,0,0,0);
+ }else if(!w->dragging&&!w->spacing.pending&&!s->busy&&!w->seek.pending&&s->initial&&s->pending_thumbs&&w->first_drop<0)stack_action(22,0,0,0,0);
 }
 static void capture_window(window *w){
  HWND hwnd=(HWND)cui_app_native_window(w->app);RECT r;

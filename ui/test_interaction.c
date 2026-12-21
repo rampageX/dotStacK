@@ -8,6 +8,16 @@ int main(void){
     spacing_queue(&spacing,12,20);assert(!spacing_ready(&spacing,true));
     spacing_queue(&spacing,6,8);assert(spacing_ready(&spacing,false)&&spacing.margin==6&&spacing.gap==8);
     spacing.pending=false;assert(!spacing_ready(&spacing,false));
+    const uint32_t columns[4][4]={{20,20,620,1040},{660,20,600,1040},{1280,20,620,1040}};
+    tile_edge_hit a=tile_edge_at(columns,3,1,1920,1080,20,20,650,500,8,8);
+    assert(a.slot==1&&a.axis==0&&a.edge==660);
+    a=tile_edge_at(columns,3,1,1920,1080,20,20,1270,500,8,8);assert(a.slot==1&&a.axis==0&&a.edge==1260);
+    a=tile_edge_at(columns,3,1,1920,1080,20,20,650,5,8,8);assert(a.slot==-1);
+    a=tile_edge_at(columns,3,0,1920,1080,20,20,20,500,8,8);assert(a.slot==-1);
+    const uint32_t rows[4][4]={{0,0,1920,360},{0,360,1920,360},{0,720,1920,360}};
+    a=tile_edge_at(rows,3,1,1920,1080,0,0,800,360,8,8);assert(a.slot==1&&a.axis==1&&a.edge==360);
+    const uint32_t custom[4][4]={{0,0,600,1080},{700,0,500,1080},{1300,0,620,1080}};
+    a=tile_edge_at(custom,3,1,1920,1080,0,0,699,500,8,8);assert(a.slot==1&&a.edge==700);
     preview_seek s={0};
     assert(!seek_ready(&s,false,500));
     seek_request(&s,false,12,1000);
