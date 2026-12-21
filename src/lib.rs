@@ -161,3 +161,5 @@ mod tests {
 pub mod engine;
 pub mod verify;
 pub mod m2;
+
+pub mod preferences;

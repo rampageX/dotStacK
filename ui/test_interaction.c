@@ -4,6 +4,10 @@
 #include <assert.h>
 #include "interaction.h"
 int main(void){
+    spacing_request spacing={0};assert(!spacing_ready(&spacing,false));
+    spacing_queue(&spacing,12,20);assert(!spacing_ready(&spacing,true));
+    spacing_queue(&spacing,6,8);assert(spacing_ready(&spacing,false)&&spacing.margin==6&&spacing.gap==8);
+    spacing.pending=false;assert(!spacing_ready(&spacing,false));
     preview_seek s={0};
     assert(!seek_ready(&s,false,500));
     seek_request(&s,false,12,1000);

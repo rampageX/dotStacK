@@ -1,5 +1,5 @@
 //! Native CUI bridge: one UI-thread state, worker owns external processes.
-use dotstack::{engine::*,m2::*,verify::verify_metadata};
+use dotstack::{engine::*,m2::*,preferences::*,verify::verify_metadata};
 use std::{cell::RefCell,ffi::{c_char,CStr},fs,io::Write,path::{Path,PathBuf},process::{Command,Stdio},sync::{Arc,atomic::{AtomicBool,Ordering},mpsc},thread,time::{Duration,SystemTime,UNIX_EPOCH}};
 use std::os::windows::process::CommandExt;
 fn err(e:impl std::fmt::Display)->String{e.to_string()}
@@ -14,13 +14,17 @@ fn tail(path:&Path)->std::io::Result<String>{
 fn root()->PathBuf{std::env::current_exe().ok().and_then(|p|p.parent().map(Path::to_path_buf)).unwrap_or_else(||PathBuf::from("."))}
 fn tools()->PathBuf{let p=root().join("ffmpeg-path.txt");fs::read_to_string(p).ok().map(|s|PathBuf::from(s.trim())).filter(|p|p.is_file()).unwrap_or_else(||PathBuf::from(r"E:\EnCoder\FFMpeg\git\bin\ffmpeg.exe"))}
 fn kind(p:&Path)->MediaKind{match p.extension().and_then(|s|s.to_str()).unwrap_or("").to_ascii_lowercase().as_str(){"gif"=>MediaKind::Gif,"png"|"jpg"|"jpeg"|"bmp"|"webp"|"tiff"=>MediaKind::Still,_=>MediaKind::Video}}
-fn settings()->ExportSettings{ExportSettings{width:1920,height:1080,encoder:Encoder::Hevc,fps:None,duration_ms:None,duration_policy:DurationPolicy::Shortest,main_slot:0,qp:22,audio_slot:None,audio_track:0,background:[0,0,0]}}
+fn settings()->ExportSettings{default_export()}
 #[derive(Clone,serde::Serialize,serde::Deserialize)]
 struct Cell{source:Source,info:MediaInfo,slot:Slot}
 #[derive(Clone,serde::Serialize,serde::Deserialize)]
 struct Edit{cells:Vec<Option<Cell>>,rects:Vec<PixelRect>,export:ExportSettings,preset:usize,margin:u32,gap:u32}
 impl Edit{
- fn new()->Self{Self{cells:vec![None,None],rects:preset_layout(Preset::Horizontal2,1920,1080,0,0).unwrap(),export:settings(),preset:1,margin:0,gap:0}}
+ fn new()->Self{Self::from_defaults(EditorDefaults::default())}
+ fn from_defaults(p:EditorDefaults)->Self{Self{cells:vec![None;p.rects.len()],rects:p.rects,export:p.export,preset:p.preset.unwrap_or(usize::MAX),margin:p.margin,gap:p.gap}}
+ fn defaults(&self)->EditorDefaults{let mut export=self.export.clone();export.audio_slot=None;export.audio_track=0;export.main_slot=0;EditorDefaults{version:1,export,rects:self.rects.clone(),preset:PRESETS.get(self.preset).map(|_|self.preset),margin:self.margin,gap:self.gap}}
+ fn reset_layout(&mut self)->Result<()>{let i=PRESETS.get(self.preset).map(|_|self.preset).unwrap_or(match self.cells.len(){1=>0,2=>1,3=>3,_=>9});self.preset(i,self.margin,self.gap)}
+
  fn project(&self)->Result<(Project,Vec<MediaInfo>)>{
   let mut sources=vec![];let mut slots=vec![];let mut info=vec![];let mut e=self.export.clone();let mut map=[None;4];
   for (i,c) in self.cells.iter().enumerate(){if let Some(c)=c{map[i]=Some(sources.len());let mut s=c.slot.clone();s.source=sources.len();s.rect=self.rects[i];sources.push(c.source.clone());slots.push(s);info.push(c.info.clone());}}
@@ -71,7 +75,7 @@ struct App{edit:Edit,undo:Vec<Edit>,redo:Vec<Edit>,ff:PathBuf,session:PathBuf,jo
 impl App{
  fn new()->Self{
   let session=root().join(format!("m2-results-{}-{}",option_env!("DOTSTACK_BUILD_ID").unwrap_or("local"),stamp()));let _=fs::create_dir_all(&session);
-  let ff=tools();let mut app=Self{edit:Edit::new(),undo:vec![],redo:vec![],ff,session,job:None,image:None,cache:None,progress:0,status:"Choose FFmpeg / import sources. GPU preview is independent of export.".into(),serial:0,cap:0,cap_state:0,selected:0,edit_revision:0,thumb_version:[0;4],initial:false,pending_thumbs:0,thumbs:std::array::from_fn(|_|None)};
+  let ff=tools();let defaults=fs::read(root().join("dotstack-settings.json")).ok().and_then(|b|EditorDefaults::from_json(&b)).unwrap_or_default();let mut app=Self{edit:Edit::from_defaults(defaults),undo:vec![],redo:vec![],ff,session,job:None,image:None,cache:None,progress:0,status:"Choose FFmpeg / import sources. GPU preview is independent of export.".into(),serial:0,cap:0,cap_state:0,selected:0,edit_revision:0,thumb_version:[0;4],initial:false,pending_thumbs:0,thumbs:std::array::from_fn(|_|None)};
   if app.ff.is_file()&&app.ff.with_file_name("ffprobe.exe").is_file(){if let Err(e)=app.probe_capabilities(false){app.status=e;}}app
  }
  fn change(&mut self,f:impl FnOnce(&mut Edit)->Result<()>)->Result<()>{
@@ -383,7 +387,7 @@ fn put(dst:&mut [u8],s:&str){let mut n=s.len().min(dst.len()-1);while !s.is_char
  17=>a.change(|e|{if z!=0&&z!=1{return Err("invalid split axis".into())}e.rects=move_spaced_edge(&e.rects,(e.export.width,e.export.height),i,x,y,z==1,e.gap)?;Ok(())}),
  18=>a.source_view(x.max(0) as u32),
  19=>a.crop_change(|e|{let c=e.cells[i].as_mut().ok_or("empty slot")?;let (w,h,_)=display_geometry(&c.info)?;let old=c.slot.crop.unwrap_or(PixelRect::new(0,0,w,h));c.slot.crop=Some(adjust_crop(old,w,h,x,y,z)?);Ok(())}),
- 20=>a.change_visual(|e|{let margin=u32::try_from(x).map_err(err)?;let gap=u32::try_from(y).map_err(err)?;e.spacing(margin,gap)}),
+ 20=>{let result=a.change_visual(|e|{let margin=u32::try_from(x).map_err(|_|"Margin must be a nonnegative even number")?;let gap=u32::try_from(y).map_err(|_|"Gap must be a nonnegative even number")?;e.spacing(margin,gap)});if let Ok(mut log)=fs::OpenOptions::new().create(true).append(true).open(a.session.join("spacing-actions.log")){let _=writeln!(log,"{} margin={x} gap={y}: {}",stamp(),match &result{Ok(())=>"applied",Err(e)=>e.as_str()});}result},
  21=>{
   if a.job.is_some(){return Err("Wait for or cancel current operation".into())}
   let mut e=a.edit.clone();e.set_audio(usize::try_from(x).map_err(err)?)?;
@@ -392,6 +396,9 @@ fn put(dst:&mut [u8],s:&str){let mut n=s.len().min(dst.len()-1);while !s.is_char
  },
  22=>a.next_thumbnail(),
  23=>Err("Enter valid seconds and positive frame rate".into()),
+ 25=>a.change(|e|e.reset_layout()),
+ 26=>a.change(|e|{reset_encoding(&mut e.export);Ok(())}),
+ 27=>a.change(|e|{reset_timing(&mut e.export);Ok(())}),
  24=>a.crop_change(|e|{let c=e.cells[i].as_mut().ok_or("empty slot")?;c.slot.fit=if x==0{Fit::Cover}else{Fit::Contain};Ok(())}),
  _=>Err("invalid operation".into())}
 })}
@@ -422,7 +429,16 @@ fn put(dst:&mut [u8],s:&str){let mut n=s.len().min(dst.len()-1);while !s.is_char
  _=>Err("invalid path action".into())}
 })}
 fn zip(dir:&Path){let dest=dir.with_extension("zip");let _=command(Path::new("powershell.exe")).args(["-NoProfile","-NonInteractive","-Command","$ErrorActionPreference='Stop'; Compress-Archive -LiteralPath $env:DOTSTACK_REPORT -DestinationPath $env:DOTSTACK_ZIP"]).env("DOTSTACK_REPORT",dir).env("DOTSTACK_ZIP",dest).status();}
-pub fn shutdown(){APP.with_borrow_mut(|a|{if let Some(j)=a.job.take(){j.cancel.store(true,Ordering::Relaxed);let _=j.handle.join();}let _=fs::write(a.session.join("last-status.txt"),&a.status);zip(&a.session);});}
+#[no_mangle]pub extern "C" fn stack_window_load(out:*mut i32)->i32{
+ if out.is_null(){return 0}
+ let Some(p)=fs::read(root().join("dotstack-window.json")).ok().and_then(|b|serde_json::from_slice::<[i32;6]>(&b).ok()).filter(valid_placement) else{return 0};
+ unsafe{std::ptr::copy_nonoverlapping(p.as_ptr(),out,6);}1
+}
+#[no_mangle]pub extern "C" fn stack_window_save(data:*const i32)->i32{
+ if data.is_null(){return 0}let mut p=[0i32;6];unsafe{std::ptr::copy_nonoverlapping(data,p.as_mut_ptr(),6);}
+ if !valid_placement(&p){return 0}i32::from(save_json(&root().join("dotstack-window.json"),&p).is_ok())
+}
+pub fn shutdown(){APP.with_borrow_mut(|a|{if let Some(j)=a.job.take(){j.cancel.store(true,Ordering::Relaxed);let _=j.handle.join();}if let Err(e)=save_json(&root().join("dotstack-settings.json"),&a.edit.defaults()){let _=fs::write(a.session.join("settings-error.txt"),e.to_string());}let _=fs::write(a.session.join("last-status.txt"),&a.status);zip(&a.session);});}
 pub fn selftest()->i32{
  let ff=tools();let fp=ff.with_file_name("ffprobe.exe");let report=root().join(format!("m2-preview-test-{}-{}",option_env!("DOTSTACK_BUILD_ID").unwrap_or("local"),stamp()));
  let run=||->Result<()>{

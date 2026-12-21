@@ -6,6 +6,9 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+typedef struct { bool pending; int64_t margin,gap; } spacing_request;
+static void spacing_queue(spacing_request *s,int64_t margin,int64_t gap){s->pending=true;s->margin=margin;s->gap=gap;}
+static bool spacing_ready(const spacing_request *s,bool busy){return s->pending&&!busy;}
 typedef struct { bool pending,source; uint32_t frame; uint64_t changed; } preview_seek;
 static void seek_request(preview_seek *s,bool source,uint32_t frame,uint64_t now){
     s->pending=true;s->source=source;s->frame=frame;s->changed=now;
