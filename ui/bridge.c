@@ -10,7 +10,7 @@
 typedef struct {
  uint32_t w,h,count,selected,busy,serial,pw,ph,cap,frame,max_frame,codec,qp,main_slot;
  int32_t audio_slot; uint32_t fps[2]; uint64_t duration; uint32_t policy,bg[3];
- uint32_t rects[4][4],crop[4],media[2],fit,view,source_max,preset,margin,gap,effective[4];
+ uint32_t rects[4][4],crop[4],media[2],fit,view,source_max,preset,margin,gap,effective[4],progress,exporting;
  int64_t trim[3];uint32_t eof,occupied[4];
  char status[1024],names[4][512],notes[1024],ff[1024];
 } snapshot;
@@ -201,6 +201,7 @@ static void frame(cui_ctx *ui,void *data){
     }
    }
   }
+  if(s->exporting)cui_progress(ui,(float)s->progress/100.0f,.width=CUI_FILL);
   cui_text(ui,s->status,.width=CUI_FILL,.color=CUI_COLOR_TEXT_SECONDARY);
   cui_row(ui,.width=CUI_FILL,.gap=8){
    cui_text(ui,"SDR BT.709  |  GPU First",.width=CUI_FILL);

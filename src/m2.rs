@@ -7,20 +7,33 @@ pub fn preview_size(w:u32,h:u32)->(u32,u32){
     let even=|v:u32|((f64::from(v)*factor).floor() as u32 & !1).max(2);
     (even(w),even(h))
 }
-pub struct PreviewPlan {pub argv:Vec<String>,pub width:u32,pub height:u32,pub frame:u32}
+pub struct PreviewPlan {pub argv:Vec<String>,pub width:u32,pub height:u32,pub frame:u32,pub first:u32,pub count:u32}
 pub fn preview_plan(p:&Project,info:&[MediaInfo],frame:u32,out:&Path)->Result<PreviewPlan>{
+    preview_window_plan(p,info,frame,1,out)
+}
+/// Contiguous exact CFR preview frames; one bounded transfer per frame, at most five frames.
+pub fn preview_window_plan(p:&Project,info:&[MediaInfo],frame:u32,window:u32,out:&Path)->Result<PreviewPlan>{
     let mut p=p.clone();p.export.audio_slot=None;
     let plan=p.plan(info,out)?;
     let (w,h)=preview_size(plan.width,plan.height);
     let frame=frame.min(plan.frames-1);
+    let count=window.clamp(1,5).min(plan.frames);
+    let first=frame.saturating_sub(count/2).min(plan.frames-count);
     // Same full-resolution libplacebo graph, same CFR frame index, then one bounded readback.
-    let graph=format!("{};[v]trim=start_frame={frame}:end_frame={},scale_cuda=w={w}:h={h}:format=nv12:passthrough=0,hwdownload,format=nv12,scale=in_color_matrix=bt709:in_range=tv:out_range=pc,format=rgba[pv]",plan.graph,frame+1);
+    let graph=format!("{};[v]trim=start_frame={first}:end_frame={},scale_cuda=w={w}:h={h}:format=nv12:passthrough=0,hwdownload,format=nv12,scale=in_color_matrix=bt709:in_range=tv:out_range=pc,format=rgba[pv]",plan.graph,first+count);
     let mut argv=plan.argv;
     strict_gpu_args(&mut argv);
     let pos=argv.iter().position(|s|s=="-filter_complex").ok_or("missing GPU graph")?;
     argv.truncate(pos);
-    argv.extend(["-filter_complex".into(),graph,"-map".into(),"[pv]".into(),"-an".into(),"-frames:v".into(),"1".into(),"-c:v".into(),"rawvideo".into(),"-threads:v".into(),"1".into(),"-fps_mode".into(),"passthrough".into(),"-pix_fmt".into(),"rgba".into(),"-f".into(),"rawvideo".into(),out.to_str().ok_or("non-Unicode preview path")?.into()]);
-    Ok(PreviewPlan{argv,width:w,height:h,frame})
+    argv.extend(["-filter_complex".into(),graph,"-map".into(),"[pv]".into(),"-an".into(),"-frames:v".into(),count.to_string(),"-c:v".into(),"rawvideo".into(),"-threads:v".into(),"1".into(),"-fps_mode".into(),"passthrough".into(),"-pix_fmt".into(),"rgba".into(),"-f".into(),"rawvideo".into(),out.to_str().ok_or("non-Unicode preview path")?.into()]);
+    Ok(PreviewPlan{argv,width:w,height:h,frame,first,count})
+}
+/// Parse only a complete FFmpeg progress line, never report 100% until verification.
+pub fn export_progress(log:&str,total:u32)->Option<u32>{
+    if total==0{return None}
+    let complete=log.rsplit_once('\n')?.0;
+    let frame=complete.lines().rev().find_map(|line|line.strip_prefix("frame=")?.trim().parse::<u64>().ok())?;
+    Some((frame.saturating_mul(100)/u64::from(total)).min(99) as u32)
 }
 /// M2 production processes stop on the first FFmpeg error; leave M1 CLI plans unchanged.
 pub fn strict_gpu_args(argv:&mut Vec<String>){
@@ -111,6 +124,11 @@ mod tests{
         let info=MediaInfo{width:640,height:480,duration_ms:Some(2000),fps:Some(Rate{num:30,den:1}),sar:"1:1".into(),rotation:0,transfer:"bt709".into(),colorspace:"bt709".into(),primaries:"bt709".into(),range:"tv".into(),codec:"av1".into(),attached_picture:false,alpha:false,audio_start_ms:None,video_start_ms:0};
         let p=source_view_project(&src,&info).unwrap();
         let plan=preview_plan(&p,&[info.clone()],0,Path::new("x.rgba")).unwrap();
+        let last=preview_window_plan(&p,&[info.clone()],59,5,Path::new("x.rgba")).unwrap();
+        assert_eq!((last.first,last.count,last.frame),(55,5,59));
+        let early=preview_window_plan(&p,&[info.clone()],0,5,Path::new("x.rgba")).unwrap();
+        assert_eq!((early.first,early.count,early.frame),(0,5,0));
+        assert_eq!(early.argv.iter().find(|s|s.contains("hwdownload")).unwrap().matches("hwdownload").count(),1);
         assert_eq!((plan.width,plan.height),(640,480));
         assert_eq!(plan.argv.iter().filter(|a|a.as_str()=="-xerror").count(),1);
         assert!(!p.plan(&[info.clone()],Path::new("x.mp4")).unwrap().argv.contains(&"-xerror".into()));
@@ -129,5 +147,6 @@ mod tests{
         let tiny=adjust_crop(r,1920,1080,0,0,100).unwrap();
         validate_rects(&[tiny],1920,1080).unwrap();
     }
+    #[test]fn progress_is_bounded_and_ignores_partial_lines(){assert_eq!(export_progress("frame=20\r\nprogress=continue\r\nframe=9",100),Some(20));assert_eq!(export_progress("frame=100\nprogress=end\n",100),Some(99));assert_eq!(export_progress("frame=100",100),None);}
     #[test]fn invalid_edit(){assert!(validate_rects(&[PixelRect::new(0,0,960,1080),PixelRect::new(958,0,960,1080)],1920,1080).is_err());}
 }
