@@ -42,9 +42,22 @@ pub fn verify_decode_args(path:&Path)->Result<Vec<String>>{
     argv.extend(["-map","0:v:0","-map","0:a:0?","-vf","null","-c:v","wrapped_avframe","-pix_fmt","cuda","-fps_mode","passthrough","-c:a","pcm_s16le","-f","null","-"].iter().map(|s|s.to_string()));
     Ok(argv)
 }
+// FFmpeg may insert a reference-frame count before the output pixel format.
+fn wrapped_cuda_output(line:&str)->bool {
+    let line=line.trim_start();
+    if !line.starts_with("Stream #"){return false}
+    let Some((_,desc))=line.split_once("Video: wrapped_avframe,") else{return false};
+    let mut fields=desc.split(',').map(str::trim);
+    let Some(first)=fields.next() else{return false};
+    let format=if let Some(count)=first.strip_suffix(" reference frame").or_else(||first.strip_suffix(" reference frames")){
+        if count.parse::<u32>().is_err(){return false}
+        fields.next().unwrap_or("")
+    }else{first};
+    format.split(['(', ' ']).next()==Some("cuda")
+}
 pub fn verified_frame_count(log:&str,progress:&str,expected:u32)->Result<u32>{
-    if !log.lines().any(|l|l.contains("input from stream")&&l.contains("pixfmt:cuda"))||
-       !log.lines().any(|l|l.contains("Video: wrapped_avframe, cuda")){
+    if !log.lines().any(|l|l.contains("input from stream")&&l.split_whitespace().any(|t|t=="pixfmt:cuda"))||
+       !log.lines().any(wrapped_cuda_output){
         return Err("NVDEC verification hardware-frame evidence missing".into())
     }
     if !progress.lines().any(|l|l.trim()=="progress=end"){return Err("NVDEC verification progress did not finish".into())}
@@ -178,7 +191,17 @@ mod tests{
         let a=verify_decode_args(Path::new("out.mp4")).unwrap();
         assert!(a.contains(&"cuda".into()));assert!(a.contains(&"-xerror".into()));
         assert!(!a.iter().any(|x|x=="-frames:v"||x.contains("hwdownload")||x.ends_with("_nvenc")));
-        let log="input from stream 0:0 pixfmt:cuda\nVideo: wrapped_avframe, cuda(tv)";
+        let input="[graph -1 input from stream 0:0 @ 0000000000724900] w:1920 h:1080 pixfmt:cuda tb:1/24000";
+        let log=&format!("{input}\r\n  Stream #0:0(und): Video: wrapped_avframe, cuda(tv)");
+        // Regression from Test 06 T600 report: verbose stream descriptor includes reference frames.
+        let real=&format!("{input}\r\n  Stream #0:0(und): Video: wrapped_avframe, 1 reference frame, cuda(tv, bt709, progressive, left), 1920x1080 [SAR 1:1 DAR 16:9], q=2-31");
+        assert_eq!(verified_frame_count(real,"frame=2384\r\nprogress=continue\r\nframe=2648\r\nprogress=end\r\n",2648).unwrap(),2648);
+        assert!(wrapped_cuda_output("  Stream #0:0: Video: wrapped_avframe, 2 reference frames, cuda(tv)"));
+        assert!(!wrapped_cuda_output("  Stream #0:0: Video: wrapped_avframe, 1 reference frame, yuv420p(cuda)"));
+        assert!(!wrapped_cuda_output("  Stream #0:0: Video: wrapped_avframe, cuda_fake"));
+        assert!(!wrapped_cuda_output("metadata Video: wrapped_avframe, cuda"));
+        assert!(verified_frame_count(&real.replace("pixfmt:cuda","pixfmt:yuv420p"),"frame=2648\nprogress=end\n",2648).is_err());
+        assert!(verified_frame_count(&real.replace("cuda(tv","yuv420p(tv"),"frame=2648\nprogress=end\n",2648).is_err());
         assert_eq!(verified_frame_count(log,"frame=59\nprogress=continue\nframe=60\nprogress=end\n",60).unwrap(),60);
         assert!(verified_frame_count(log,"frame=59\nprogress=end\n",60).is_err());
         assert!(verified_frame_count(log,"frame=60\nprogress=continue\n",60).is_err());
