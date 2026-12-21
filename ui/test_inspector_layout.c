@@ -14,6 +14,9 @@ int main(void) {
             float budget=inspector_group_budget(panel);
             float inner=budget-INSPECTOR_PAD_LEFT-INSPECTOR_PAD_RIGHT;
             assert(groups*inner+(groups-1)*INSPECTOR_GROUP_GAP+INSPECTOR_PAD_LEFT+INSPECTOR_PAD_RIGHT<=panel+0.001f);
+            float control=inspector_control_width(budget);
+            assert(control>=200&&control<=INSPECTOR_CONTROL_MAX);
+            assert(control+INSPECTOR_RESET_WIDTH+INSPECTOR_CONTROL_GAP<=inner+0.001f);
             for(int fields=2;fields<=4;fields++){
                 int n=inspector_columns(budget,fields);
                 float width=inspector_field_width(budget,n);

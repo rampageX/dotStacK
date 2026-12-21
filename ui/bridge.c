@@ -8,6 +8,7 @@
 #include <string.h>
 #include <math.h>
 #include "inspector_layout.h"
+#include "inspector_controls.h"
 #include "interaction.h"
 typedef struct {
  uint32_t w,h,count,selected,busy,serial,pw,ph,cap,cap_state,frame,max_frame,codec,qp,main_slot;
@@ -58,7 +59,7 @@ static void fields(window *w,bool global){
   if(!w->spacing.pending){number(w->margin,s->margin);number(w->gap,s->gap);}w->committed_margin=s->margin;w->committed_gap=s->gap;w->refresh_spacing=false;
  }w->codec=s->codec;w->main=s->main_slot;w->policy=s->policy;
 }
-static void audio_select(cui_ctx *ui,const snapshot *s){
+static void audio_select(cui_ctx *ui,const snapshot *s,float width){
  // CUI copies labels to its frame arena; temporary list contains all probed audio streams.
  size_t n=s->audio_count;
  if(!n||n>INT32_MAX)return;
@@ -67,7 +68,7 @@ static void audio_select(cui_ctx *ui,const snapshot *s){
  if(!labels||!items){free(labels);free(items);cui_text(ui,"Audio list unavailable (memory allocation failed)",.width=CUI_FILL);return;}
  for(size_t i=0;i<n;i++){items[i]=labels[i];if(stack_audio_label((uint32_t)i,labels[i],sizeof(labels[i]))!=1){free(labels);free(items);return;}}
  int index=(int)s->audio_choice;
- if(cui_select(ui,"audio",items,(int)n,&index,.width=CUI_FILL,.label="Output audio track",.searchable=n>8,.disabled=s->busy))stack_action(21,index,0,0,0);
+ if(cui_select(ui,"audio",items,(int)n,&index,.width=CUI_PX(width),.searchable=n>8,.disabled=s->busy))stack_action(21,index,0,0,0);
  free(labels);free(items);
 }
 static void dialog(window *w,int act){
@@ -185,9 +186,6 @@ static void paint_splitter(cui_ctx *ui,cui_rect r,void *data){
  cui_draw_rect(ui,(cui_rect){x-0.5f,r.y+2,1,r.h-4},CUI_CORNERS(0),color);
  if(r.h>=26)cui_draw_rect(ui,(cui_rect){x-1.5f,r.y+r.h/2-12,3,24},CUI_CORNERS(1.5f),color);
 }
-static bool reset_button(cui_ctx *ui,const char *id,const char *tip,bool disabled){
- cui_push_id(ui,id);bool hit=cui_icon_button(ui,CUI_ICON_ROTATE_CCW,.size=CUI_SIZE_SM,.tooltip=tip,.disabled=disabled);cui_pop_id(ui);return hit;
-}
 static void request_spacing(window *w,int64_t margin,int64_t gap){spacing_queue(&w->spacing,margin,gap);w->seek.pending=false;}
 static void frame_body(cui_ctx *ui,void *data){
  window *w=data;snapshot *s=&w->s;
@@ -247,6 +245,7 @@ static void frame_body(cui_ctx *ui,void *data){
  float panel=inspector_width(viewport,w->split_ratio);
  bool wide=inspector_groups(panel)==2;
  float group_budget=inspector_group_budget(panel);
+ float field_width=inspector_control_width(group_budget);
  cui_column(ui,.width=CUI_FILL,.height=CUI_FILL,.pad=WORKSPACE_PAD,.gap=8,.bg=CUI_COLOR_BACKGROUND){
   cui_row(ui,.width=CUI_FILL,.gap=8,.align=CUI_ALIGN_CENTER){
    cui_canvas(ui,"brand",CUI_PX(28),CUI_PX(28),paint_logo,NULL,0);
@@ -256,7 +255,7 @@ static void frame_body(cui_ctx *ui,void *data){
    if(cui_button(ui,"FFmpeg",.disabled=s->busy))dialog(w,0);
    if(cui_button(ui,"Recheck NVENC",.disabled=s->busy))stack_action(16,0,0,0,0);
   }
-  cui_row(ui,.width=CUI_FILL,.gap=8){
+  cui_row(ui,.width=CUI_FILL,.gap=8,.align=CUI_ALIGN_CENTER){
    cui_text(ui,"Canvas",.color=CUI_COLOR_TEXT_SECONDARY);
    cui_select(ui,"preset",presets,12,&w->preset,.width=CUI_FILL);
    if(cui_button(ui,"Apply preset",.disabled=s->busy))stack_action(2,w->preset,s->margin,s->gap,0);
@@ -268,10 +267,8 @@ static void frame_body(cui_ctx *ui,void *data){
    if(cui_button(ui,"Undo",.disabled=s->busy))stack_action(13,0,0,0,0);
    if(cui_button(ui,"Redo",.disabled=s->busy))stack_action(14,0,0,0,0);
   }
-  cui_row(ui,.width=CUI_FILL,.gap=8){
-   cui_text(ui,"Spacing (even px)",.color=CUI_COLOR_TEXT_SECONDARY);
-   cui_input(ui,"margin",w->margin,24,.width=CUI_PX(88),.suffix="Margin");
-   cui_input(ui,"gap",w->gap,24,.width=CUI_PX(88),.suffix="Gap");
+  cui_row(ui,.width=CUI_FILL,.gap=8,.align=CUI_ALIGN_CENTER){
+   spacing_fields(ui,w->margin,w->gap);
    if(cui_button(ui,"Apply spacing",.disabled=s->exporting))request_spacing(w,num(w->margin),num(w->gap));
    if(reset_button(ui,"reset-spacing","Reset margin and gap to 0",s->exporting)){number(w->margin,0);number(w->gap,0);request_spacing(w,0,0);}
    cui_text(ui,"Space color",.color=CUI_COLOR_TEXT_SECONDARY);
@@ -328,8 +325,9 @@ static void frame_body(cui_ctx *ui,void *data){
      }
      cui_row(ui,.width=CUI_FILL,.gap=4){if(w->swap>=(int)s->count)w->swap=0;cui_select(ui,"swap",slots,s->count,&w->swap,.width=CUI_FILL);if(cui_button(ui,"Swap source",.disabled=s->busy))stack_action(15,w->swap,0,0,0);}
      cui_disabled_scope(ui,s->busy||!s->occupied[s->selected]){
-      cui_row(ui,.width=CUI_FILL,.gap=4,.align=CUI_ALIGN_CENTER){
-      if(cui_select(ui,"fit",fits,2,&w->fit,.width=CUI_FILL,.label="Fit to tile"))stack_action(24,w->fit,0,0,0);
+      inspector_label(ui,"Fit to tile");
+      inspector_control_row(ui){
+      if(cui_select(ui,"fit",fits,2,&w->fit,.width=CUI_PX(field_width)))stack_action(24,w->fit,0,0,0);
       if(reset_button(ui,"reset-fit","Reset fit to Cover - center",false))stack_action(24,0,0,0,0);
       }
       if(cui_button(ui,"Crop source")){w->seek.pending=false;stack_action(18,(int64_t)(s->initial?s->thumb_frame[s->selected]:fminf(w->source_time,s->source_max)),0,0,0);}
@@ -355,7 +353,8 @@ static void frame_body(cui_ctx *ui,void *data){
      cui_accordion(ui,"Trim / sync",&w->time_open){
       const char *trim_labels[]={"Start (s)","End (s, 0=auto)","Shift (s)"};char *trim_values[]={w->trim[0],w->trim[1],w->trim[2]};
       labeled_inputs(ui,trim_values,trim_labels,3,"trim",group_budget);
-      cui_select(ui,"end",ends,2,&w->eof,.width=CUI_FILL,.label="When video ends");
+      inspector_label(ui,"When video ends");
+      inspector_control_row(ui){cui_select(ui,"end",ends,2,&w->eof,.width=CUI_PX(field_width));}
       cui_row(ui,.width=CUI_FILL,.gap=4,.align=CUI_ALIGN_CENTER){
       if(cui_button(ui,"Apply trim",.disabled=s->busy||!s->occupied[s->selected])){
        int64_t in,out,shift;if(seconds_ms(w->trim[0],&in)&&seconds_ms(w->trim[1],&out)&&seconds_ms(w->trim[2],&shift))stack_action(7,in,out,shift,w->eof);else stack_action(23,0,0,0,0);
@@ -369,30 +368,38 @@ static void frame_body(cui_ctx *ui,void *data){
      cui_text(ui,"Output settings",.font=CUI_FONT_MEDIUM,.color=CUI_COLOR_ACCENT);
      cui_box(ui,.dir=wide?CUI_ROW:CUI_COLUMN,.width=CUI_FILL,.gap=INSPECTOR_GROUP_GAP){
      cui_column(ui,.width=CUI_FILL,.gap=7){
-     cui_select(ui,"codec",codecs,3,&w->codec,.width=CUI_FILL,.label="Video encoder");
+     inspector_label(ui,"Video encoder");
+     inspector_control_row(ui){cui_select(ui,"codec",codecs,3,&w->codec,.width=CUI_PX(field_width));}
      char caps[96];snprintf(caps,sizeof(caps),"NVENC  HEVC %s  H264 %s  AV1 %s",s->cap&1?"OK":s->cap_state==2?"N/A":s->cap_state==1?"...":"--",s->cap&2?"OK":s->cap_state==2?"N/A":s->cap_state==1?"...":"--",s->cap&4?"OK":s->cap_state==2?"N/A":s->cap_state==1?"...":"--");cui_text(ui,caps,.width=CUI_FILL,.color=CUI_COLOR_TEXT_SECONDARY);
-     cui_row(ui,.width=CUI_FILL,.gap=4,.align=CUI_ALIGN_CENTER){
-      cui_input(ui,"qp",w->qp,24,.width=CUI_FILL,.label="Quality (QP)");
+     inspector_label(ui,"Quality (QP)");
+     inspector_control_row(ui){
+      cui_input(ui,"qp",w->qp,24,.width=CUI_PX(field_width));
       if(reset_button(ui,"reset-encoder","Reset encoder to HEVC 10-bit and QP 22",s->busy))stack_action(26,0,0,0,0);
      }
-     cui_row(ui,.width=CUI_FILL,.gap=4,.align=CUI_ALIGN_CENTER){
-      audio_select(ui,s);
+     inspector_label(ui,"Output audio track");
+     inspector_control_row(ui){
+      audio_select(ui,s,field_width);
       if(reset_button(ui,"reset-audio","Reset audio to Mute",s->busy))stack_action(21,0,0,0,0);
      }
      }
      cui_column(ui,.width=CUI_FILL,.gap=7){
-     cui_select(ui,"main",slots,s->count,&w->main,.width=CUI_FILL,.label="Main video");
+     inspector_label(ui,"Main video");
+     inspector_control_row(ui){cui_select(ui,"main",slots,s->count,&w->main,.width=CUI_PX(field_width));}
      int old_fps=w->fps_mode;
-     if(cui_select(ui,"frame rate",frame_rates,FPS_CUSTOM+1,&w->fps_mode,.width=CUI_FILL,.label="Output frame rate")&&w->fps_mode==FPS_CUSTOM&&old_fps!=FPS_CUSTOM){
+     inspector_label(ui,"Output frame rate");
+     inspector_control_row(ui){
+     if(cui_select(ui,"frame rate",frame_rates,FPS_CUSTOM+1,&w->fps_mode,.width=CUI_PX(field_width))&&w->fps_mode==FPS_CUSTOM&&old_fps!=FPS_CUSTOM){
       number(w->fpsn,old_fps?fps_presets[old_fps][0]:30);number(w->fpsd,fps_presets[old_fps][1]);
+     }
+     if(reset_button(ui,"reset-timing","Reset frame rate, main video and duration",s->busy))stack_action(27,0,0,0,0);
      }
      if(w->fps_mode==FPS_CUSTOM){
       const char *labels[]={"Numerator","Denominator"};char *values[]={w->fpsn,w->fpsd};
-      labeled_inputs(ui,values,labels,2,"custom fps",group_budget);
+      labeled_inputs(ui,values,labels,2,"custom fps",field_width+INSPECTOR_PAD_LEFT+INSPECTOR_PAD_RIGHT);
      }
-     cui_input(ui,"duration",w->duration,24,.width=CUI_FILL,.label="Duration (seconds; 0 = auto)");
-     if(strtod(w->duration,NULL)==0)cui_select(ui,"duration policy",policies,2,&w->policy,.width=CUI_FILL,.label="Automatic duration");
-     if(reset_button(ui,"reset-timing","Reset frame rate, main video and duration",s->busy))stack_action(27,0,0,0,0);
+     inspector_label(ui,"Duration (seconds; 0 = auto)");
+     inspector_control_row(ui){cui_input(ui,"duration",w->duration,24,.width=CUI_PX(field_width));}
+     if(strtod(w->duration,NULL)==0){inspector_label(ui,"Automatic duration");inspector_control_row(ui){cui_select(ui,"duration policy",policies,2,&w->policy,.width=CUI_PX(field_width));}}
      }
      }
      if(cui_button(ui,"Apply output settings",.disabled=s->busy)){

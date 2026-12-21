@@ -12,6 +12,10 @@
 #define INSPECTOR_FIELD_GAP 6
 #define INSPECTOR_GROUP_GAP 12.0f
 #define INSPECTOR_WIDE_THRESHOLD 720.0f
+#define INSPECTOR_RESET_WIDTH 30.0f
+#define INSPECTOR_CONTROL_GAP 6.0f
+#define INSPECTOR_CONTROL_MAX 420.0f
+#define SPACING_VALUE_WIDTH 84.0f
 static float workspace_available(float viewport_width) {
     float w=viewport_width-2*WORKSPACE_PAD-WORKSPACE_DIVIDER;
     return w>0?w:0;
@@ -47,6 +51,11 @@ static float inspector_group_budget(float panel_width) {
     float inner=panel_width-INSPECTOR_PAD_LEFT-INSPECTOR_PAD_RIGHT;
     return inspector_groups(panel_width)==1?panel_width:
         (inner-INSPECTOR_GROUP_GAP)/2+INSPECTOR_PAD_LEFT+INSPECTOR_PAD_RIGHT;
+}
+/* One budget for every single-value inspector field, whether or not it has a reset. */
+static float inspector_control_width(float group_budget) {
+    float w=group_budget-INSPECTOR_PAD_LEFT-INSPECTOR_PAD_RIGHT-INSPECTOR_RESET_WIDTH-INSPECTOR_CONTROL_GAP;
+    return w>INSPECTOR_CONTROL_MAX?INSPECTOR_CONTROL_MAX:w>0?w:0;
 }
 static int inspector_columns(float panel_width,int fields) {
     float inner=panel_width-INSPECTOR_PAD_LEFT-INSPECTOR_PAD_RIGHT;
