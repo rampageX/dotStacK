@@ -201,7 +201,7 @@ fn capability_identity(ff:&Path,report:&Path,stop:&AtomicBool)->Option<Capabilit
   match child.try_wait(){Ok(Some(s)) if s.success()=>break,Ok(Some(_))|Err(_)=>return None,Ok(None)=>thread::sleep(Duration::from_millis(50))}
  }
  let gpu=fs::read_to_string(path).ok()?.trim().to_owned();if gpu.is_empty()||!gpu.contains("GPU-"){return None}
- Some(CapabilityIdentity{schema:1,ffmpeg:ff.to_string_lossy().into_owned(),size:m.len(),modified_ns:time.as_nanos().to_string(),gpu})
+ Some(CapabilityIdentity{schema:CAPABILITY_SCHEMA,ffmpeg:ff.to_string_lossy().into_owned(),size:m.len(),modified_ns:time.as_nanos().to_string(),gpu})
 }
 fn cached_capability_job(ff:&Path,report:&Path,stop:&AtomicBool,force:bool)->Result<(u32,bool)>{
  let cache_dir=std::env::var_os("LOCALAPPDATA").map(PathBuf::from).map(|p|p.join("dotStacK")).filter(|p|fs::create_dir_all(p).is_ok()).unwrap_or_else(root);
@@ -210,23 +210,23 @@ fn cached_capability_job(ff:&Path,report:&Path,stop:&AtomicBool,force:bool)->Res
  if !force{if let Some(id)=id.as_ref(){if let Ok(data)=fs::read(&cache){if let Some(mask)=cached_capability(&data,id){
   fs::write(report.join("capabilities.txt"),format!("CACHE HIT: verified mask {mask}\n")).map_err(err)?;return Ok((mask,true))
  }}}}
- let mask=capability_job(ff,report,stop)?;
- if let Some(identity)=id{if mask!=0{let temp=cache.with_extension(format!("{}.tmp",stamp()));if let Ok(data)=serde_json::to_vec_pretty(&CapabilityCache{identity,mask}){if fs::write(&temp,data).is_ok(){let _=fs::rename(&temp,&cache);let _=fs::remove_file(&temp);}}}else{let _=fs::remove_file(&cache);}}
+ let (mask,complete)=capability_job(ff,report,stop)?;
+ if let Some(identity)=id{if mask!=0&&complete{let temp=cache.with_extension(format!("{}.tmp",stamp()));if let Ok(data)=serde_json::to_vec_pretty(&CapabilityCache{identity,mask}){if fs::write(&temp,data).is_ok(){let _=fs::rename(&temp,&cache);let _=fs::remove_file(&temp);}}}else{let _=fs::remove_file(&cache);}}
  Ok((mask,false))
 }
-fn capability_job(ff:&Path,report:&Path,stop:&AtomicBool)->Result<u32>{
- let mut mask=0;let mut summary=String::new();
+fn capability_job(ff:&Path,report:&Path,stop:&AtomicBool)->Result<(u32,bool)>{
+ let mut mask=0;let mut complete=true;let mut summary=String::new();
  for (enc,bit) in [(Encoder::Hevc,1),(Encoder::H264,2),(Encoder::Av1,4)]{
   let argv=capability_args(enc);fs::write(report.join(format!("capability-{}.json",enc.name())),serde_json::to_vec_pretty(&argv).map_err(err)?).map_err(err)?;
-  let result=run_process(ff,&argv,&report.join(format!("capability-{}.log",enc.name())),stop);
+  let log_path=report.join(format!("capability-{}.log",enc.name()));let result=run_process(ff,&argv,&log_path,stop);
   if stop.load(Ordering::Relaxed){return Err("Capability probe cancelled".into())}
   match result{
    Ok(log) if log.contains("Using input frames context (format cuda)")=>{mask|=bit;summary.push_str(&format!("{}: PASS (CUDA input)\n",enc.name()));},
-   Ok(_)=>summary.push_str(&format!("{}: FAIL (no CUDA frame evidence)\n",enc.name())),
-   Err(e)=>summary.push_str(&format!("{}: unavailable / failed: {e}\n",enc.name())),
+   Ok(_)=>{complete=false;summary.push_str(&format!("{}: FAIL (no CUDA frame evidence)\n",enc.name()));},
+   Err(e)=>{let log=fs::read_to_string(&log_path).unwrap_or_default();if nvenc_unsupported(&log){summary.push_str(&format!("{}: unsupported (device rejected codec/features)\n",enc.name()));}else{complete=false;summary.push_str(&format!("{}: probe FAIL: {e}\n",enc.name()));}},
   }
   fs::write(report.join("capabilities.txt"),&summary).map_err(err)?;
- }Ok(mask)
+ }Ok((mask,complete))
 }
 fn gpu_input_evidence(p:&Project,log:&str)->Result<()>{
  let required=p.slots.iter().filter(|s|p.sources[s.source].kind==MediaKind::Video).count();
@@ -429,8 +429,10 @@ pub fn selftest()->i32{
   fs::create_dir_all(&report).map_err(err)?;let stop=AtomicBool::new(false);let mut sources=vec![];let mut info=vec![];
   for (i,c) in ["red","blue","green"].iter().enumerate(){let path=report.join(format!("fixture-{i}.mp4"));let argv=vec!["-hide_banner".into(),"-nostdin".into(),"-n".into(),"-f".into(),"lavfi".into(),"-i".into(),format!("color=c={c}:s=640x480:r=30:d=2,drawbox=x=50:y=40:w=180:h=120:color=white:t=fill,drawbox=x=380:y=260:w=200:h=150:color=black:t=fill,drawbox=x=0:y=0:w=40:h=40:color=white:t=fill:enable=gte(t\\,1)"),"-an".into(),"-c:v".into(),"libx264".into(),"-pix_fmt".into(),"yuv420p".into(),"-colorspace".into(),"bt709".into(),"-color_primaries".into(),"bt709".into(),"-color_trc".into(),"bt709".into(),"-color_range".into(),"tv".into(),path.to_string_lossy().into_owned()];run_process(&ff,&argv,&report.join(format!("fixture-{i}.log")),&stop)?;let s=Source{path,kind:MediaKind::Video};info.push(probe_media(&fp,&s)?);sources.push(s);}
   let mut e=settings();e.width=960;e.height=540;e.encoder=Encoder::H264;e.fps=Some(Rate{num:30,den:1});e.qp=18;
-  let _mask=capability_job(&ff,&report,&stop)?;
+  let (mask,complete)=capability_job(&ff,&report,&stop)?;
   let mut summary=String::new();let mut failures=0;
+  if mask&3!=3||!complete{failures+=1;summary.push_str(&format!("NVENC capability: FAIL (mask {mask}, definitive results {complete}); see capabilities.txt\n"));}
+  else{summary.push_str(&format!("NVENC capability: PASS (HEVC/H.264; AV1 {})\n",if mask&4!=0{"supported"}else{"device rejected codec/features"}));}
   for (n,preset) in [Preset::Horizontal2,Preset::LeftTwo,Preset::Grid4].iter().enumerate(){
    let rects=preset_layout(*preset,e.width,e.height,0,0)?;let slots=rects.iter().enumerate().map(|(i,r)|Slot{source:i%3,rect:*r,crop:None,fit:Fit::Cover,in_ms:0,out_ms:None,offset_ms:if n==2&&i==1{500}else{0},end_policy:EndPolicy::Background}).collect();
    let mut export=e.clone();if n==1{export.encoder=Encoder::Hevc;}let p=Project{version:1,sources:sources.clone(),slots,export};let dir=report.join(format!("case-{n}"));fs::create_dir(&dir).map_err(err)?;
@@ -595,6 +597,17 @@ pub fn selftest()->i32{
    })();
    match test{Ok(())=>summary.push_str(&format!("{name}: PASS, exact gap/margin geometry and RGB samples in GPU preview and encoded output\n")),Err(e)=>{failures+=1;summary.push_str(&format!("{name}: FAIL: {e}\n"));fs::write(dir.join("error.txt"),e).map_err(err)?;}}
   }
+  if mask&4!=0{
+   let dir=report.join("av1-encode");fs::create_dir(&dir).map_err(err)?;
+   let test=(||->Result<()>{
+    let mut export=e.clone();export.encoder=Encoder::Av1;
+    let rects=preset_layout(Preset::Horizontal2,export.width,export.height,0,0)?;
+    let slots=rects.iter().enumerate().map(|(i,r)|Slot{source:i,rect:*r,crop:None,fit:Fit::Cover,in_ms:0,out_ms:None,offset_ms:0,end_policy:EndPolicy::Background}).collect();
+    let p=Project{version:1,sources:sources.clone(),slots,export};
+    export_job(&ff,&fp,&p,&info,&dir.join("export.mp4"),&dir,&stop)?;Ok(())
+   })();
+   match test{Ok(())=>summary.push_str("AV1 NVENC: PASS (10-bit GPU composite export and NVDEC verification)\n"),Err(e)=>{failures+=1;summary.push_str(&format!("AV1 NVENC: FAIL: {e}\n"));}}
+  }else if complete{summary.push_str("AV1 NVENC: N/A (device rejected codec/features)\n");}
   // Explicitly test AV1 decode on this GPU, not AV1 encoding capability. Software codec is fixture generation only.
   let av_dir=report.join("av1-decode");fs::create_dir(&av_dir).map_err(err)?;
   let av=av_dir.join("av1.mp4");

@@ -105,7 +105,8 @@ pub fn verified_frame_count(log:&str,progress:&str,expected:u32)->Result<u32>{
     if frames!=expected{return Err(format!("NVDEC decoded {frames}, expected {expected} frames"))}
     Ok(frames)
 }
-/// Cache schema is independent of application build SHA, invalidated on hardware/tool changes.
+pub const CAPABILITY_SCHEMA:u32=2;
+/// Cache schema is independent of application build SHA, invalidated on hardware/tool/probe changes.
 #[derive(Clone,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
 pub struct CapabilityIdentity{pub schema:u32,pub ffmpeg:String,pub size:u64,pub modified_ns:String,pub gpu:String}
 #[derive(Clone,Debug,serde::Serialize,serde::Deserialize)]
@@ -264,10 +265,14 @@ pub fn move_spaced_edge(rects:&[PixelRect],canvas:(u32,u32),selected:usize,edge:
     }
     validate_rects(&updated,canvas.0,canvas.1)?;Ok(updated)
 }
+/// Only an explicit codec/features rejection can be treated as persistent unsupported hardware.
+pub fn nvenc_unsupported(log:&str)->bool{
+    log.lines().any(|l|l.contains("_nvenc @")&&(l.contains("Codec not supported")||l.contains("Provided device doesn't support required NVENC features")))
+}
 /// A real one-frame CUDA NVENC capability probe, not an encoder-list check.
 pub fn capability_args(enc:Encoder)->Vec<String>{
     let pix=if enc==Encoder::H264{"nv12"}else{"p010le"};
-    let mut args=["-hide_banner","-nostdin","-loglevel","verbose","-init_hw_device",NVIDIA_VULKAN_DEVICE,"-init_hw_device",CUDA_FROM_VULKAN,"-filter_hw_device","cu","-f","lavfi","-i","color=s=128x128:r=30:d=0.1","-vf"].iter().map(|s|s.to_string()).collect::<Vec<_>>();
+    let mut args=["-hide_banner","-nostdin","-loglevel","verbose","-init_hw_device",NVIDIA_VULKAN_DEVICE,"-init_hw_device",CUDA_FROM_VULKAN,"-filter_hw_device","cu","-f","lavfi","-i","color=s=1280x720:r=30:d=0.1","-vf"].iter().map(|s|s.to_string()).collect::<Vec<_>>();
     args.push(format!("format={pix},hwupload"));args.extend(["-c:v",enc.name(),"-pix_fmt","cuda","-gpu","0","-frames:v","1","-f","null","-"].iter().map(|s|s.to_string()));args
 }
 #[cfg(test)]
@@ -327,7 +332,7 @@ mod tests{
         assert_eq!(move_spaced_edge(&moved,(960,540),1,i64::from(moved[1].x),i64::from(r[1].x),false,24).unwrap(),r);
         assert!(move_spaced_edge(&r,(960,540),0,edge,10,false,24).is_err());
     }
-    #[test]fn capability_uses_same_device_and_depth(){for enc in [Encoder::H264,Encoder::Hevc,Encoder::Av1]{let a=capability_args(enc);assert!(a.contains(&NVIDIA_VULKAN_DEVICE.to_string()));assert!(a.contains(&CUDA_FROM_VULKAN.to_string()));assert!(a.contains(&enc.name().to_string()));assert!(a.contains(&format!("format={},hwupload",if enc==Encoder::H264{"nv12"}else{"p010le"})));assert!(!a.iter().any(|s|s.contains("hwdownload")));}}
+    #[test]fn capability_uses_same_device_and_depth(){for enc in [Encoder::H264,Encoder::Hevc,Encoder::Av1]{let a=capability_args(enc);assert!(a.contains(&NVIDIA_VULKAN_DEVICE.to_string()));assert!(a.contains(&CUDA_FROM_VULKAN.to_string()));assert!(a.contains(&enc.name().to_string()));assert!(a.contains(&"color=s=1280x720:r=30:d=0.1".to_string()));assert!(a.windows(2).any(|v|v[0]=="-frames:v"&&v[1]=="1"));assert!(a.contains(&format!("format={},hwupload",if enc==Encoder::H264{"nv12"}else{"p010le"})));assert!(!a.iter().any(|s|s.contains("hwdownload")));}}
     #[test]fn strict_and_source_view(){
         let src=Source{path:"sample.mp4".into(),kind:MediaKind::Video};
         let info=MediaInfo{width:640,height:480,duration_ms:Some(2000),fps:Some(Rate{num:30,den:1}),sar:"1:1".into(),rotation:0,transfer:"bt709".into(),colorspace:"bt709".into(),primaries:"bt709".into(),range:"tv".into(),codec:"av1".into(),attached_picture:false,alpha:false,audio_start_ms:None,audio_tracks:vec![],video_start_ms:0};
@@ -389,10 +394,16 @@ mod tests{
         assert!(verified_frame_count(log,"frame=60\nprogress=continue\n",60).is_err());
         assert!(verified_frame_count("Video: wrapped_avframe, yuv420p","frame=60\nprogress=end\n",60).is_err());
     }
+    #[test]fn capability_failure_classification(){
+        assert!(nvenc_unsupported("[av1_nvenc @ 0000] Codec not supported"));
+        assert!(!nvenc_unsupported("[av1_nvenc @ 0000] InitializeEncoder failed: invalid param (8): Frame dimensions are less than the minimum supported value."));
+        assert!(!nvenc_unsupported("Codec not supported"));
+    }
     #[test]fn capability_cache_matches_hardware_and_binary(){
-        let mut id=CapabilityIdentity{schema:1,ffmpeg:"ffmpeg.exe".into(),size:1,modified_ns:"2".into(),gpu:"GPU-X, driver 1".into()};
+        let mut id=CapabilityIdentity{schema:CAPABILITY_SCHEMA,ffmpeg:"ffmpeg.exe".into(),size:1,modified_ns:"2".into(),gpu:"GPU-X, driver 1".into()};
         let data=serde_json::to_vec(&CapabilityCache{identity:id.clone(),mask:3}).unwrap();
         assert_eq!(cached_capability(&data,&id),Some(3));
+        id.schema=1;assert_eq!(cached_capability(&data,&id),None);id.schema=CAPABILITY_SCHEMA;
         id.gpu="GPU-X, driver 2".into();assert_eq!(cached_capability(&data,&id),None);
         id.gpu="GPU-X, driver 1".into();id.size=2;assert_eq!(cached_capability(&data,&id),None);
         assert_eq!(cached_capability(b"bad",&id),None);
