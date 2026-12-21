@@ -169,8 +169,8 @@ static void frame(cui_ctx *ui,void *data){
   cui_row(ui,.width=CUI_FILL,.gap=8){
    cui_text(ui,"SDR BT.709  |  GPU First",.width=CUI_FILL);
    if(cui_button(ui,"Cancel",.disabled=!s->busy))stack_action(12,0,0,0,0);
-   if(cui_button(ui,"Test export 5s",.disabled=s->busy||!s->cap))dialog(w,4);
-   if(cui_button(ui,"Export MP4",.variant=CUI_BUTTON_PRIMARY,.disabled=s->busy||!s->cap))dialog(w,3);
+   if(cui_button(ui,"Test export 5s",.disabled=s->busy||!(s->cap&(1u<<s->codec))))dialog(w,4);
+   if(cui_button(ui,"Export MP4",.variant=CUI_BUTTON_PRIMARY,.disabled=s->busy||!(s->cap&(1u<<s->codec))))dialog(w,3);
   }
  }
 }

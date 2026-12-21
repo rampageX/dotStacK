@@ -30,7 +30,7 @@ impl Edit{
  }
 }
 struct Image{rgba:Vec<u8>,w:u32,h:u32,frame:u32}
-enum Outcome{Preview(Image),Export(String),Error(String)}
+enum Outcome{Preview(Image),Export(String),Capabilities(u32),Error(String)}
 struct Job{cancel:Arc<AtomicBool>,rx:mpsc::Receiver<Outcome>,handle:thread::JoinHandle<()>,log:PathBuf}
 struct App{edit:Edit,undo:Vec<Edit>,redo:Vec<Edit>,ff:PathBuf,session:PathBuf,job:Option<Job>,image:Option<Image>,status:String,serial:u32,cap:u32,selected:usize}
 impl App{
@@ -45,7 +45,16 @@ impl App{
  }
  fn invalidate(&mut self){self.image=None;self.serial=self.serial.wrapping_add(1);self.status="Layout changed; refresh GPU preview".into();}
  fn poll(&mut self){
-  if let Some(j)=self.job.as_ref(){if let Ok(result)=j.rx.try_recv(){let j=self.job.take().unwrap();let _=j.handle.join();match result{Outcome::Preview(i)=>{self.status=format!("GPU preview frame {} ({}x{}, one bounded RGBA display transfer)",i.frame,i.w,i.h);self.image=Some(i);self.serial=self.serial.wrapping_add(1);},Outcome::Export(s)=>self.status=s,Outcome::Error(s)=>self.status=s}}else if j.handle.is_finished(){let j=self.job.take().unwrap();let _=j.handle.join();self.status="Worker exited without result".into();}else if let Ok(mut f)=fs::File::open(&j.log){use std::io::{Read,Seek,SeekFrom};let size=f.metadata().map(|m|m.len()).unwrap_or(0);let _=f.seek(SeekFrom::Start(size.saturating_sub(4096)));let mut buf=Vec::new();let _=f.read_to_end(&mut buf);if let Some(line)=String::from_utf8_lossy(&buf).split(['\r','\n']).rev().find(|l|l.starts_with("frame=")){self.status=line.to_owned();}}}
+  if let Some(j)=self.job.as_ref(){if let Ok(result)=j.rx.try_recv(){let j=self.job.take().unwrap();let _=j.handle.join();match result{Outcome::Preview(i)=>{self.status=format!("GPU preview frame {} ({}x{}, one bounded RGBA display transfer)",i.frame,i.w,i.h);self.image=Some(i);self.serial=self.serial.wrapping_add(1);},Outcome::Export(s)=>self.status=s,Outcome::Capabilities(mask)=>{self.cap=mask;self.status=format!("NVENC probe: HEVC {} | H.264 {} | AV1 {}",if mask&1!=0{"OK"}else{"unavailable"},if mask&2!=0{"OK"}else{"unavailable"},if mask&4!=0{"OK"}else{"unavailable"});},Outcome::Error(s)=>self.status=s}}else if j.handle.is_finished(){let j=self.job.take().unwrap();let _=j.handle.join();self.status="Worker exited without result".into();}else if let Ok(mut f)=fs::File::open(&j.log){use std::io::{Read,Seek,SeekFrom};let size=f.metadata().map(|m|m.len()).unwrap_or(0);let _=f.seek(SeekFrom::Start(size.saturating_sub(4096)));let mut buf=Vec::new();let _=f.read_to_end(&mut buf);if let Some(line)=String::from_utf8_lossy(&buf).split(['\r','\n']).rev().find(|l|l.starts_with("frame=")){self.status=line.to_owned();}}}
+ }
+ fn probe_capabilities(&mut self)->Result<()>{
+  if self.job.is_some(){return Err("Operation already running".into())}
+  if !self.ff.is_file(){return Err("Select patched FFmpeg first".into())}
+  self.cap=0;
+  let ff=self.ff.clone();let report=self.session.join(format!("capabilities-{}",stamp()));fs::create_dir_all(&report).map_err(err)?;
+  let cancel=Arc::new(AtomicBool::new(false));let stop=cancel.clone();let (tx,rx)=mpsc::channel();let progress_log=report.join("capability-hevc_nvenc.log");
+  let handle=thread::spawn(move||{let result=capability_job(&ff,&report,&stop).map(Outcome::Capabilities).unwrap_or_else(Outcome::Error);let _=tx.send(result);});
+  self.job=Some(Job{cancel,rx,handle,log:progress_log});self.status="Probing real CUDA NVENC capability...".into();Ok(())
  }
  fn start(&mut self,preview:bool,frame:u32,out:PathBuf,trial:bool)->Result<()>{
   if self.job.is_some(){return Err("Operation already running".into())}
@@ -63,6 +72,20 @@ impl App{
 fn run_process(ff:&Path,argv:&[String],log:&Path,stop:&AtomicBool)->Result<String>{
  let file=fs::File::create(log).map_err(err)?;let mut c=command(ff).args(argv).stdout(Stdio::null()).stderr(Stdio::from(file)).spawn().map_err(err)?;
  loop{if stop.load(Ordering::Relaxed){let _=c.kill();let _=c.wait();return Err("Cancelled; logs and any partial output retained".into())}if let Some(s)=c.try_wait().map_err(err)?{let l=fs::read_to_string(log).map_err(err)?;if !s.success(){return Err(format!("FFmpeg failed ({s}); {}",log.display()))}return Ok(l)}thread::sleep(Duration::from_millis(60));}
+}
+fn capability_job(ff:&Path,report:&Path,stop:&AtomicBool)->Result<u32>{
+ let mut mask=0;let mut summary=String::new();
+ for (enc,bit) in [(Encoder::Hevc,1),(Encoder::H264,2),(Encoder::Av1,4)]{
+  let argv=capability_args(enc);fs::write(report.join(format!("capability-{}.json",enc.name())),serde_json::to_vec_pretty(&argv).map_err(err)?).map_err(err)?;
+  let result=run_process(ff,&argv,&report.join(format!("capability-{}.log",enc.name())),stop);
+  if stop.load(Ordering::Relaxed){return Err("Capability probe cancelled".into())}
+  match result{
+   Ok(log) if log.contains("Using input frames context (format cuda)")=>{mask|=bit;summary.push_str(&format!("{}: PASS (CUDA input)\n",enc.name()));},
+   Ok(_)=>summary.push_str(&format!("{}: FAIL (no CUDA frame evidence)\n",enc.name())),
+   Err(e)=>summary.push_str(&format!("{}: unavailable / failed: {e}\n",enc.name())),
+  }
+  fs::write(report.join("capabilities.txt"),&summary).map_err(err)?;
+ }Ok(mask)
 }
 fn gpu_input_evidence(p:&Project,log:&str)->Result<()>{
  let required=p.slots.iter().filter(|s|p.sources[s.source].kind==MediaKind::Video).count();
@@ -126,6 +149,8 @@ fn put(dst:&mut [u8],s:&str){let mut n=s.len().min(dst.len()-1);while !s.is_char
  12=>{if let Some(j)=&a.job{j.cancel.store(true,Ordering::Relaxed);}Ok(())},
  13|14=>{if a.job.is_some(){return Err("Busy".into())}let (from,to)=if action==13{(&mut a.undo,&mut a.redo)}else{(&mut a.redo,&mut a.undo)};if let Some(edit)=from.pop(){to.push(a.edit.clone());a.edit=edit;a.selected=a.selected.min(a.edit.rects.len()-1);a.invalidate()}Ok(())},
  15=>a.change(|e|{let j=x as usize;if j>=e.cells.len(){return Err("invalid slot".into())}e.cells.swap(i,j);Ok(())}),
+ 16=>a.probe_capabilities(),
+ 17=>a.change(|e|{if z!=0&&z!=1{return Err("invalid split axis".into())}e.rects=move_shared_edge(&e.rects,(e.export.width,e.export.height),x,y,z==1)?;Ok(())}),
  _=>Err("invalid operation".into())}
 })}
 #[no_mangle]pub extern "C" fn stack_path(action:u32,path:*const c_char)->i32{boundary(|a|{
@@ -151,21 +176,26 @@ pub fn selftest()->i32{
   fs::create_dir_all(&report).map_err(err)?;let stop=AtomicBool::new(false);let mut sources=vec![];let mut info=vec![];
   for (i,c) in ["red","blue","green"].iter().enumerate(){let path=report.join(format!("fixture-{i}.mp4"));let argv=vec!["-hide_banner".into(),"-nostdin".into(),"-n".into(),"-f".into(),"lavfi".into(),"-i".into(),format!("color=c={c}:s=640x480:r=30:d=2,drawbox=x=50:y=40:w=180:h=120:color=white:t=fill,drawbox=x=380:y=260:w=200:h=150:color=black:t=fill"),"-an".into(),"-c:v".into(),"libx264".into(),"-pix_fmt".into(),"yuv420p".into(),"-colorspace".into(),"bt709".into(),"-color_primaries".into(),"bt709".into(),"-color_trc".into(),"bt709".into(),"-color_range".into(),"tv".into(),path.to_string_lossy().into_owned()];run_process(&ff,&argv,&report.join(format!("fixture-{i}.log")),&stop)?;let s=Source{path,kind:MediaKind::Video};info.push(probe_media(&fp,&s)?);sources.push(s);}
   let mut e=settings();e.width=960;e.height=540;e.encoder=Encoder::H264;e.fps=Some(Rate{num:30,den:1});e.qp=18;
-  let mut summary=String::new();
+  let _mask=capability_job(&ff,&report,&stop)?;
+  let mut summary=String::new();let mut failures=0;
   for (n,preset) in [Preset::Horizontal2,Preset::LeftTwo,Preset::Grid4].iter().enumerate(){
    let rects=preset_layout(*preset,e.width,e.height,0,0)?;let slots=rects.iter().enumerate().map(|(i,r)|Slot{source:i%3,rect:*r,crop:None,fit:Fit::Cover,in_ms:0,out_ms:None,offset_ms:if n==2&&i==1{500}else{0},end_policy:EndPolicy::Background}).collect();
    let mut export=e.clone();if n==1{export.encoder=Encoder::Hevc;}let p=Project{version:1,sources:sources.clone(),slots,export};let dir=report.join(format!("case-{n}"));fs::create_dir(&dir).map_err(err)?;
+   let case=||->Result<i32>{
    let image=preview_job(&ff,&p,&info,3,&dir,&stop)?;
    let out=dir.join("export.mp4");export_job(&ff,&fp,&p,&info,&out,&dir,&stop)?;
    // CPU decode only for the independent reference test, never production preview.
-   let reference=dir.join("reference.rgba");let args=vec!["-hide_banner".into(),"-nostdin".into(),"-n".into(),"-i".into(),out.to_string_lossy().into_owned(),"-vf".into(),"select=eq(n\\,3),scale=in_color_matrix=bt709:in_range=tv:out_range=pc,format=rgba".into(),"-frames:v".into(),"1".into(),"-f".into(),"rawvideo".into(),reference.to_string_lossy().into_owned()];
+   let reference=dir.join("reference.rgba");let args=vec!["-hide_banner".into(),"-nostdin".into(),"-n".into(),"-i".into(),out.to_string_lossy().into_owned(),"-vf".into(),"select=eq(n\\,3),scale=in_color_matrix=bt709:in_range=tv:out_range=pc,format=rgba".into(),"-frames:v".into(),"1".into(),"-threads:v".into(),"1".into(),"-fps_mode".into(),"passthrough".into(),"-f".into(),"rawvideo".into(),reference.to_string_lossy().into_owned()];
    run_process(&ff,&args,&dir.join("reference.log"),&stop)?;let raw=fs::read(&reference).map_err(err)?;if raw.len()!=image.rgba.len(){return Err("reference size mismatch".into())}
    let mut max_delta=0i32;for r in rects{for (x,y) in [(r.x+r.w/4,r.y+r.h/4),(r.x+r.w/2,r.y+r.h/2),(r.x+3*r.w/4,r.y+3*r.h/4)]{let pos=((y*image.w+x)*4) as usize;for c in 0..3{max_delta=max_delta.max((i32::from(raw[pos+c])-i32::from(image.rgba[pos+c])).abs());}}}
    if max_delta>20{return Err(format!("case {n}: preview/export sample delta {max_delta}"))}
-   summary.push_str(&format!("case {n}: PASS, 3 interior samples per slot, max RGB delta {max_delta}\n"));fs::write(report.join("summary.txt"),&summary).map_err(err)?;
+   Ok(max_delta)
+   };
+   match case(){Ok(max_delta)=>summary.push_str(&format!("case {n}: PASS, 3 interior samples per slot, max RGB delta {max_delta}\n")),Err(e)=>{failures+=1;summary.push_str(&format!("case {n}: FAIL: {e}\n"));fs::write(dir.join("error.txt"),e).map_err(err)?;}}
+   fs::write(report.join("summary.txt"),&summary).map_err(err)?;
    // Retain media locally for inspection; report zip below excludes it.
   }
-  Ok(())
+  if failures==0{Ok(())}else{Err(format!("{failures}/3 cases failed; inspect summary.txt"))}
  };
  let result=run();let _=fs::write(report.join("result.txt"),match &result{Ok(())=>"PASS".into(),Err(e)=>format!("FAIL: {e}")});
  let stage=report.with_extension("report");fn copy(src:&Path,dst:&Path)->std::io::Result<()>{fs::create_dir_all(dst)?;for e in fs::read_dir(src)?{let e=e?;let p=e.path();let d=dst.join(e.file_name());if p.is_dir(){copy(&p,&d)?;}else if !matches!(p.extension().and_then(|s|s.to_str()),Some("mp4"|"rgba")){fs::copy(p,d)?;}}Ok(())}

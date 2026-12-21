@@ -4,6 +4,10 @@ use serde::{Deserialize,Serialize};
 use std::{path::{Path,PathBuf},process::Command};
 
 pub type Result<T> = std::result::Result<T,String>;
+// Select by device name, not system-dependent Vulkan enumeration order.
+// CUDA must be derived from the same physical NVIDIA Vulkan device.
+pub const NVIDIA_VULKAN_DEVICE:&str="vulkan=vk:NVIDIA,disable_multiplane=1,disable_host_image_copy=1";
+pub const CUDA_FROM_VULKAN:&str="cuda=cu@vk";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PixelRect {pub x:u32,pub y:u32,pub w:u32,pub h:u32}
@@ -239,7 +243,7 @@ impl Project {
         if depth==8{notes.push("H.264 explicitly selected: GPU conversion to NV12 8-bit output".into())}
         if e.fps.is_none(){notes.push(format!("target CFR selected from main source average rate: {}",fps.text()))}
         notes.push(format!("Export graph: CUDA video frames -> Vulkan libplacebo -> CUDA {pix} NVENC; still/GIF CPU decode and conversion only"));
-        let mut g=Vec::new();let mut argv=strings(&["-hide_banner","-nostdin","-n","-loglevel","verbose","-benchmark","-init_hw_device","vulkan=vk:0,disable_multiplane=1,disable_host_image_copy=1","-init_hw_device","cuda=cu@vk","-filter_hw_device","cu"]);
+        let mut g=Vec::new();let mut argv=strings(&["-hide_banner","-nostdin","-n","-loglevel","verbose","-benchmark","-init_hw_device",NVIDIA_VULKAN_DEVICE,"-init_hw_device",CUDA_FROM_VULKAN,"-filter_hw_device","cu"]);
         let rate=fps.text();
         for (i,s) in slots.iter().enumerate(){
             let src=&self.sources[s.source];let m=&info[s.source];
@@ -359,6 +363,8 @@ mod tests{
     use super::*;
     fn info()->MediaInfo{MediaInfo{width:1920,height:1080,duration_ms:Some(10000),fps:Some(Rate{num:30000,den:1001}),sar:"1:1".into(),rotation:0,transfer:"bt709".into(),colorspace:"bt709".into(),primaries:"bt709".into(),range:"tv".into(),codec:"hevc".into(),attached_picture:false,alpha:false,audio_start_ms:None,video_start_ms:0}}
     fn project()->Project{Project{version:1,sources:vec![Source{path:"中文 space.mp4".into(),kind:MediaKind::Video}],slots:vec![Slot{source:0,rect:PixelRect::new(0,0,960,1080),crop:None,fit:Fit::Cover,in_ms:1000,out_ms:Some(6000),offset_ms:0,end_policy:EndPolicy::Background},Slot{source:0,rect:PixelRect::new(960,0,960,1080),crop:None,fit:Fit::Cover,in_ms:0,out_ms:None,offset_ms:0,end_policy:EndPolicy::Background}],export:ExportSettings{width:1920,height:1080,encoder:Encoder::Hevc,fps:None,duration_ms:None,duration_policy:DurationPolicy::Shortest,main_slot:0,qp:20,audio_slot:None,background:[0,0,0]}}}
+    #[test]fn gpu_device_selection_is_not_vulkan_index(){let p=project();let plan=p.plan(&[info()],Path::new("out.mp4")).unwrap();let devices=plan.argv.windows(2).filter(|a|a[0]=="-init_hw_device").map(|a|a[1].as_str()).collect::<Vec<_>>();assert_eq!(devices,["vulkan=vk:NVIDIA,disable_multiplane=1,disable_host_image_copy=1","cuda=cu@vk"]);assert!(plan.argv.windows(2).any(|a|a[0]=="-hwaccel_device"&&a[1]=="cu"));}
+    #[test]fn preview_keeps_nvidia_device_and_one_readback(){let p=project();let plan=crate::m2::preview_plan(&p,&[info()],3,Path::new("preview.rgba")).unwrap();assert!(plan.argv.contains(&NVIDIA_VULKAN_DEVICE.to_string()));assert!(plan.argv.contains(&CUDA_FROM_VULKAN.to_string()));let g=plan.argv.windows(2).find(|a|a[0]=="-filter_complex").unwrap()[1].as_str();assert_eq!(g.matches("hwdownload").count(),1);assert!(g.contains("scale_cuda=w=960:h=540:format=nv12:passthrough=0,hwdownload"));assert!(!plan.argv.iter().any(|x|x.ends_with("_nvenc")));assert_eq!(plan.frame,3);}
     #[test]fn center_half_and_rate(){let p=project();let plan=p.plan(&[info()],Path::new("out.mp4")).unwrap();assert_eq!(plan.slots[0].crop,PixelRect::new(480,0,960,1080));assert_eq!(plan.frames,149);assert_eq!(plan.fps.text(),"30000/1001");assert_eq!(plan.argv.iter().filter(|v|v.as_str()=="中文 space.mp4").count(),2);assert!(!plan.graph.contains("hwdownload"));assert!(plan.graph.contains("fit_mode=contain"));}
     #[test]fn rejects_invalid(){let mut p=project();p.slots[1].rect.x=958;assert!(p.validate_layout().is_err());let mut p=project();p.slots[0].crop=Some(PixelRect::new(u32::MAX-1,0,8,8));assert!(p.plan(&[info()],Path::new("a")).is_err());let mut m=info();m.transfer="smpte2084".into();assert!(project().plan(&[m],Path::new("a")).is_err());let mut p=project();p.slots[0].offset_ms=-9000;assert!(p.plan(&[info()],Path::new("a")).is_err())}
     #[test]fn timeline_and_audio(){

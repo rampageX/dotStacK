@@ -34,10 +34,34 @@ pub fn resize_rects(rects:&[PixelRect],old:(u32,u32),new:(u32,u32))->Result<Vec<
     let rs=rects.iter().map(|r|{let x=edge(r.x,old.0,new.0);let y=edge(r.y,old.1,new.1);PixelRect::new(x,y,edge(r.x+r.w,old.0,new.0)-x,edge(r.y+r.h,old.1,new.1)-y)}).collect::<Vec<_>>();
     validate_rects(&rs,new.0,new.1)?;Ok(rs)
 }
+/// Move every rectangle boundary aligned to the selected interior split.
+pub fn move_shared_edge(rects:&[PixelRect],canvas:(u32,u32),edge:i64,new:i64,vertical:bool)->Result<Vec<PixelRect>>{
+    validate_rects(rects,canvas.0,canvas.1)?;
+    let limit=i64::from(if vertical{canvas.1}else{canvas.0});
+    if edge<=0||edge>=limit||new<=0||new>=limit||edge%2!=0||new%2!=0{return Err("split must be an even interior coordinate".into())}
+    let mut updated=rects.to_vec();let mut found=false;
+    for r in &mut updated{
+        let (start,len)=if vertical{(&mut r.y,&mut r.h)}else{(&mut r.x,&mut r.w)};
+        let old=i64::from(*start);let end=old+i64::from(*len);
+        let (a,b)=if old==edge{found=true;(new,end)}else if end==edge{found=true;(old,new)}else{(old,end)};
+        if b-a<2{return Err("split crosses rectangle boundary".into())}
+        *start=a as u32;*len=(b-a) as u32;
+    }
+    if !found{return Err("no matching split".into())}
+    validate_rects(&updated,canvas.0,canvas.1)?;Ok(updated)
+}
+/// A real one-frame CUDA NVENC capability probe, not an encoder-list check.
+pub fn capability_args(enc:Encoder)->Vec<String>{
+    let pix=if enc==Encoder::H264{"nv12"}else{"p010le"};
+    let mut args=["-hide_banner","-nostdin","-loglevel","verbose","-init_hw_device",NVIDIA_VULKAN_DEVICE,"-init_hw_device",CUDA_FROM_VULKAN,"-filter_hw_device","cu","-f","lavfi","-i","color=s=128x128:r=30:d=0.1","-vf"].iter().map(|s|s.to_string()).collect::<Vec<_>>();
+    args.push(format!("format={pix},hwupload"));args.extend(["-c:v",enc.name(),"-pix_fmt","cuda","-gpu","0","-frames:v","1","-f","null","-"].iter().map(|s|s.to_string()));args
+}
 #[cfg(test)]
 mod tests{
     use super::*;
     #[test]fn bounded_preview_size(){assert_eq!(preview_size(3840,2160),(960,540));assert_eq!(preview_size(1080,1920),(540,960));assert_eq!(preview_size(640,480),(640,480));}
     #[test]fn all_presets_rescale_without_overlap(){for p in PRESETS{let r=preset_layout(p,1920,1080,0,0).unwrap();validate_rects(&r,1920,1080).unwrap();resize_rects(&r,(1920,1080),(1080,1920)).unwrap();}}
+    #[test]fn shared_grid_split(){let r=preset_layout(Preset::Grid4,1920,1080,0,0).unwrap();let next=move_shared_edge(&r,(1920,1080),960,800,false).unwrap();assert_eq!(next[0],PixelRect::new(0,0,800,540));assert_eq!(next[1],PixelRect::new(800,0,1120,540));assert_eq!(next[2],PixelRect::new(0,540,800,540));assert_eq!(next[3],PixelRect::new(800,540,1120,540));assert!(move_shared_edge(&r,(1920,1080),960,-2,false).is_err());assert!(move_shared_edge(&r,(1920,1080),960,801,false).is_err());}
+    #[test]fn capability_uses_same_device_and_depth(){for enc in [Encoder::H264,Encoder::Hevc,Encoder::Av1]{let a=capability_args(enc);assert!(a.contains(&NVIDIA_VULKAN_DEVICE.to_string()));assert!(a.contains(&CUDA_FROM_VULKAN.to_string()));assert!(a.contains(&enc.name().to_string()));assert!(a.contains(&format!("format={},hwupload",if enc==Encoder::H264{"nv12"}else{"p010le"})));assert!(!a.iter().any(|s|s.contains("hwdownload")));}}
     #[test]fn invalid_edit(){assert!(validate_rects(&[PixelRect::new(0,0,960,1080),PixelRect::new(958,0,960,1080)],1920,1080).is_err());}
 }
