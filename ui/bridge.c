@@ -10,13 +10,14 @@
 #include "inspector_layout.h"
 typedef struct {
  uint32_t w,h,count,selected,busy,serial,pw,ph,cap,cap_state,frame,max_frame,codec,qp,main_slot;
- int32_t audio_slot; uint32_t fps[2]; uint64_t duration; uint32_t policy,bg[3];
+ uint32_t audio_count,audio_choice; uint32_t fps[2]; uint64_t duration; uint32_t policy,bg[3];
  uint32_t rects[4][4],crop[4],media[2],fit,view,source_max,preset,margin,gap,effective[4],progress,exporting;
  int64_t trim[3];uint32_t eof,occupied[4];
  char status[1024],names[4][512],notes[1024],ff[1024];
 } snapshot;
 extern int32_t stack_snapshot(snapshot*);
 extern int32_t stack_image(uint8_t*,size_t);
+extern int32_t stack_audio_label(uint32_t,char*,size_t);
 extern int32_t stack_import(uint32_t,const char*);
 extern uint32_t stack_drop_target(const snapshot*,float,float,float,float,float,float);
 extern int32_t stack_action(uint32_t,int64_t,int64_t,int64_t,int64_t);
@@ -25,12 +26,11 @@ typedef struct{
  cui_app *app; snapshot s;
  uint32_t serial,selected; cui_texture tex;
  char rect[4][24],crop[4][24],trim[3][24],width[24],height[24],margin[24],gap[24],qp[24],fpsn[24],fpsd[24],duration[24],hex[24]; cui_color gap_color;
- int preset,codec,audio,main,fit,eof,policy,swap;
+ int preset,codec,main,fit,eof,policy,swap;
  float time,source_time,wheel; cui_rect board; int dragging,axis; uint32_t edge; float mx,my; uint32_t orig[4]; bool first;
 } window;
 static const char *presets[]={"Single","Left / right","Top / bottom","Three columns","Three rows","Left two / right one","Right two / left one","Top two / bottom one","Bottom two / top one","Four grid","Four columns","Four rows"};
 static const char *codecs[]={"HEVC 10-bit","H.264 8-bit","AV1 10-bit"};
-static const char *audio[]={"Mute","A","B","C","D"};
 static const char *slots[]={"A","B","C","D"};
 static const char *fits[]={"Cover - center","Contain - full"};
 static const char *ends[]={"Background","Freeze"};
@@ -44,7 +44,19 @@ static void fields(window *w){
  for(int j=0;j<3;j++)number(w->trim[j],s->trim[j]);
  w->gap_color=(cui_color){(uint8_t)s->bg[0],(uint8_t)s->bg[1],(uint8_t)s->bg[2],255};snprintf(w->hex,24,"%02X%02X%02X",w->gap_color.r,w->gap_color.g,w->gap_color.b);
  number(w->width,s->w);number(w->height,s->h);number(w->qp,s->qp);number(w->fpsn,s->fps[0]);number(w->fpsd,s->fps[1]);number(w->duration,s->duration);
- if(s->preset<12)w->preset=s->preset;number(w->margin,s->margin);number(w->gap,s->gap);w->fit=s->fit;w->eof=s->eof;w->codec=s->codec;w->main=s->main_slot;w->audio=s->audio_slot+1;w->policy=s->policy;
+ if(s->preset<12)w->preset=s->preset;number(w->margin,s->margin);number(w->gap,s->gap);w->fit=s->fit;w->eof=s->eof;w->codec=s->codec;w->main=s->main_slot;w->policy=s->policy;
+}
+static void audio_select(cui_ctx *ui,const snapshot *s){
+ // CUI copies labels to its frame arena; temporary list contains all probed audio streams.
+ size_t n=s->audio_count;
+ if(!n||n>INT32_MAX)return;
+ char (*labels)[256]=calloc(n,sizeof(*labels));
+ const char **items=calloc(n,sizeof(*items));
+ if(!labels||!items){free(labels);free(items);cui_text(ui,"Audio list unavailable (memory allocation failed)",.width=CUI_FILL);return;}
+ for(size_t i=0;i<n;i++){items[i]=labels[i];if(stack_audio_label((uint32_t)i,labels[i],sizeof(labels[i]))!=1){free(labels);free(items);return;}}
+ int index=(int)s->audio_choice;
+ if(cui_select(ui,"audio",items,(int)n,&index,.width=CUI_FILL,.label="Output audio track",.searchable=n>8,.disabled=s->busy))stack_action(21,index,0,0,0);
+ free(labels);free(items);
 }
 static void dialog(window *w,int act){
  char path[32768]={0};cui_file_dialog_opts opts={0};opts.kind=(act==1||act==3||act==4)?CUI_FILE_SAVE:CUI_FILE_OPEN;
@@ -256,9 +268,9 @@ static void frame(cui_ctx *ui,void *data){
      cui_select(ui,"codec",codecs,3,&w->codec,.width=CUI_FILL);
      char caps[96];snprintf(caps,sizeof(caps),"NVENC  HEVC %s  H264 %s  AV1 %s",s->cap&1?"OK":s->cap_state==2?"N/A":s->cap_state==1?"...":"--",s->cap&2?"OK":s->cap_state==2?"N/A":s->cap_state==1?"...":"--",s->cap&4?"OK":s->cap_state==2?"N/A":s->cap_state==1?"...":"--");cui_text(ui,caps,.width=CUI_FILL,.color=CUI_COLOR_TEXT_SECONDARY);
      cui_input(ui,"qp",w->qp,24,.width=CUI_FILL,.suffix="QP");
-     cui_select(ui,"audio",audio,5,&w->audio,.width=CUI_FILL,.label="Audio source (first track)");
+     audio_select(ui,s);
      cui_select(ui,"main",slots,s->count,&w->main,.width=CUI_FILL,.label="Main video");
-     if(cui_button(ui,"Apply codec / audio / main",.disabled=s->busy))stack_action(8,w->codec,num(w->qp),w->audio-1,w->main);
+     if(cui_button(ui,"Apply codec / main",.disabled=s->busy))stack_action(8,w->codec,num(w->qp),0,w->main);
      cui_text(ui,"CFR (0 = main) / duration ms (0 = auto)",.width=CUI_FILL);
      const char *timing_labels[]={"FPS numerator","FPS denominator","Duration (ms)"};char *timing_values[]={w->fpsn,w->fpsd,w->duration};
      labeled_inputs(ui,timing_values,timing_labels,3,"timing",panel);

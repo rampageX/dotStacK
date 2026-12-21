@@ -49,7 +49,7 @@ fn fixture(ff:&Path,p:&Path,src:&str,tail:&[&str])->R<()>{
 }
 fn slot(source:usize,rect:PixelRect,fit:Fit)->Slot{Slot{source,rect,crop:None,fit,in_ms:0,out_ms:None,offset_ms:0,end_policy:EndPolicy::Background}}
 fn project(sources:Vec<Source>,slots:Vec<Slot>,encoder:Encoder)->Project{
-    Project{version:1,sources,slots,export:ExportSettings{width:1920,height:1080,encoder,fps:Some(Rate{num:30,den:1}),duration_ms:Some(1800),duration_policy:DurationPolicy::Shortest,main_slot:0,qp:1,audio_slot:None,background:[64;3]}}
+    Project{version:1,sources,slots,export:ExportSettings{width:1920,height:1080,encoder,fps:Some(Rate{num:30,den:1}),duration_ms:Some(1800),duration_policy:DurationPolicy::Shortest,main_slot:0,qp:1,audio_slot:None,audio_track:0,background:[64;3]}}
 }
 fn inspect(ff:&Path,out:&Path,points:&[(u32,u32,u16)],report:&Path)->R<()>{
     let o=Command::new(ff).args(["-v","error","-nostdin","-i"]).arg(out).args(["-frames:v","1","-pix_fmt","yuv420p10le","-f","rawvideo","pipe:1"]).output()?;

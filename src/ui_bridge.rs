@@ -14,7 +14,7 @@ fn tail(path:&Path)->std::io::Result<String>{
 fn root()->PathBuf{std::env::current_exe().ok().and_then(|p|p.parent().map(Path::to_path_buf)).unwrap_or_else(||PathBuf::from("."))}
 fn tools()->PathBuf{let p=root().join("ffmpeg-path.txt");fs::read_to_string(p).ok().map(|s|PathBuf::from(s.trim())).filter(|p|p.is_file()).unwrap_or_else(||PathBuf::from(r"E:\EnCoder\FFMpeg\git\bin\ffmpeg.exe"))}
 fn kind(p:&Path)->MediaKind{match p.extension().and_then(|s|s.to_str()).unwrap_or("").to_ascii_lowercase().as_str(){"gif"=>MediaKind::Gif,"png"|"jpg"|"jpeg"|"bmp"|"webp"|"tiff"=>MediaKind::Still,_=>MediaKind::Video}}
-fn settings()->ExportSettings{ExportSettings{width:1920,height:1080,encoder:Encoder::Hevc,fps:None,duration_ms:None,duration_policy:DurationPolicy::Shortest,main_slot:0,qp:22,audio_slot:None,background:[0,0,0]}}
+fn settings()->ExportSettings{ExportSettings{width:1920,height:1080,encoder:Encoder::Hevc,fps:None,duration_ms:None,duration_policy:DurationPolicy::Shortest,main_slot:0,qp:22,audio_slot:None,audio_track:0,background:[0,0,0]}}
 #[derive(Clone,serde::Serialize,serde::Deserialize)]
 struct Cell{source:Source,info:MediaInfo,slot:Slot}
 #[derive(Clone,serde::Serialize,serde::Deserialize)]
@@ -29,6 +29,22 @@ impl Edit{
   if e.duration_ms.is_none()&&!sources.iter().any(|s|s.kind==MediaKind::Video){e.duration_ms=Some(5000);}
   let p=Project{version:1,sources,slots,export:e};p.validate_layout()?;Ok((p,info))
  }
+ fn audio_choices(&self)->impl Iterator<Item=(usize,usize,&AudioTrack)>{
+  self.cells.iter().enumerate().filter_map(|(i,c)|c.as_ref().filter(|c|c.source.kind==MediaKind::Video).map(|c|(i,c))).flat_map(|(i,c)|c.info.audio_tracks.iter().enumerate().map(move |(j,t)|(i,j,t)))
+ }
+ fn mute(&mut self){self.export.audio_slot=None;self.export.audio_track=0;}
+ fn set_audio(&mut self,index:usize)->Result<()>{
+  if index==0{self.mute();return Ok(())}
+  let (slot,track,t)=self.audio_choices().nth(index-1).ok_or("Audio choice no longer exists")?;
+  if t.start_ms.is_none(){return Err("Selected audio has no reliable start timestamp; cannot align safely".into())}
+  self.export.audio_slot=Some(slot);self.export.audio_track=track;Ok(())
+ }
+ fn validate_audio(&self)->Result<()>{
+  if let Some(i)=self.export.audio_slot{
+   let c=self.cells.get(i).and_then(Option::as_ref).ok_or("Selected audio source is empty")?;
+   if c.source.kind!=MediaKind::Video{return Err("Audio requires a video source".into())}c.info.audio_start(self.export.audio_track)?;
+  }Ok(())
+ }
  fn spacing(&mut self,margin:u32,gap:u32)->Result<()>{
   self.rects=spacing_layout(&self.rects,(self.export.width,self.export.height),PRESETS.get(self.preset).copied(),(self.margin,self.gap),(margin,gap))?;
   self.margin=margin;self.gap=gap;Ok(())
@@ -36,7 +52,7 @@ impl Edit{
  fn preset(&mut self,index:usize,margin:u32,gap:u32)->Result<()>{
   let r=preset_layout(*PRESETS.get(index).ok_or("invalid preset")?,self.export.width,self.export.height,margin,gap)?;
   if self.cells.iter().skip(r.len()).any(Option::is_some){return Err("Clear extra slots before reducing layout".into())}
-  self.cells.resize(r.len(),None);self.export.main_slot=self.export.main_slot.min(r.len()-1);if self.export.audio_slot.is_some_and(|i|i>=r.len()){self.export.audio_slot=None;}self.rects=r;self.preset=index;self.margin=margin;self.gap=gap;Ok(())
+  self.cells.resize(r.len(),None);self.export.main_slot=self.export.main_slot.min(r.len()-1);if self.export.audio_slot.is_some_and(|i|i>=r.len()){self.mute();}self.rects=r;self.preset=index;self.margin=margin;self.gap=gap;Ok(())
  }
 }
 #[derive(Clone)]
@@ -182,7 +198,7 @@ fn gpu_input_evidence(p:&Project,log:&str)->Result<()>{
  if log.lines().filter(|l|l.contains("input from stream")&&l.contains("pixfmt:cuda")).count()<required||!log.contains("Imported vulkan device properties"){return Err("GPU input / Vulkan evidence missing; inspect log".into())}Ok(())
 }
 fn preview_key(p:&Project,ff:&Path)->Option<Vec<u8>>{
- let mut key=serde_json::to_vec(p).ok()?;
+ let mut visual=p.clone();visual.export.audio_slot=None;visual.export.audio_track=0;let mut key=serde_json::to_vec(&visual).ok()?;
  for path in std::iter::once(ff).chain(p.sources.iter().map(|s|s.path.as_path())){
   let m=fs::metadata(path).ok()?;let t=m.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
   key.extend(m.len().to_le_bytes());key.extend(t.as_nanos().to_le_bytes());
@@ -244,9 +260,9 @@ thread_local!{static APP:RefCell<App>=RefCell::new(App::new());}
 fn boundary(f:impl FnOnce(&mut App)->Result<()>)->i32{std::panic::catch_unwind(std::panic::AssertUnwindSafe(||APP.with_borrow_mut(|a|{a.poll();match f(a){Ok(())=>1,Err(e)=>{a.status=e;0}}}))).unwrap_or(-1)}
 fn string(p:*const c_char)->Result<String>{if p.is_null(){return Err("null input".into())}unsafe{CStr::from_ptr(p)}.to_str().map(str::to_owned).map_err(err)}
 fn put(dst:&mut [u8],s:&str){let mut n=s.len().min(dst.len()-1);while !s.is_char_boundary(n){n-=1}dst[..n].copy_from_slice(&s.as_bytes()[..n]);dst[n]=0;}
-#[repr(C)] pub struct Snapshot{w:u32,h:u32,count:u32,selected:u32,busy:u32,serial:u32,pw:u32,ph:u32,cap:u32,cap_state:u32,frame:u32,max_frame:u32,codec:u32,qp:u32,main_slot:u32,audio_slot:i32,fps:[u32;2],duration:u64,policy:u32,bg:[u32;3],rects:[[u32;4];4],crop:[u32;4],media:[u32;2],fit:u32,view:u32,source_max:u32,preset:u32,margin:u32,gap:u32,effective:[u32;4],progress:u32,exporting:u32,trim:[i64;3],eof:u32,occupied:[u32;4],status:[u8;1024],names:[[u8;512];4],notes:[u8;1024],ff:[u8;1024]}
+#[repr(C)] pub struct Snapshot{w:u32,h:u32,count:u32,selected:u32,busy:u32,serial:u32,pw:u32,ph:u32,cap:u32,cap_state:u32,frame:u32,max_frame:u32,codec:u32,qp:u32,main_slot:u32,audio_count:u32,audio_choice:u32,fps:[u32;2],duration:u64,policy:u32,bg:[u32;3],rects:[[u32;4];4],crop:[u32;4],media:[u32;2],fit:u32,view:u32,source_max:u32,preset:u32,margin:u32,gap:u32,effective:[u32;4],progress:u32,exporting:u32,trim:[i64;3],eof:u32,occupied:[u32;4],status:[u8;1024],names:[[u8;512];4],notes:[u8;1024],ff:[u8;1024]}
 #[no_mangle]pub extern "C" fn stack_snapshot(out:*mut Snapshot)->i32{boundary(|a|{
- if out.is_null(){return Err("null snapshot".into())}let s=unsafe{&mut *out};s.w=a.edit.export.width;s.h=a.edit.export.height;s.count=a.edit.rects.len() as u32;s.selected=a.selected as u32;s.busy=u32::from(a.job.is_some());s.serial=a.serial;s.cap=a.cap;s.cap_state=a.cap_state;s.frame=a.image.as_ref().map_or(0,|i|i.frame);s.pw=a.image.as_ref().map_or(0,|i|i.w);s.ph=a.image.as_ref().map_or(0,|i|i.h);s.max_frame=0;s.source_max=0;s.progress=a.progress;s.exporting=u32::from(a.job.as_ref().is_some_and(|j|j.total.is_some()));s.preset=u32::try_from(a.edit.preset).unwrap_or(u32::MAX);s.margin=a.edit.margin;s.gap=a.edit.gap;s.effective=[0;4];s.codec=match a.edit.export.encoder{Encoder::Hevc=>0,Encoder::H264=>1,Encoder::Av1=>2};s.qp=a.edit.export.qp as u32;s.main_slot=a.edit.export.main_slot as u32;s.audio_slot=a.edit.export.audio_slot.map_or(-1,|v|v as i32);s.fps=a.edit.export.fps.map_or([0,1],|r|[r.num,r.den]);s.duration=a.edit.export.duration_ms.unwrap_or(0);s.policy=u32::from(a.edit.export.duration_policy==DurationPolicy::Longest);s.bg=a.edit.export.background.map(u32::from);
+ if out.is_null(){return Err("null snapshot".into())}let s=unsafe{&mut *out};s.w=a.edit.export.width;s.h=a.edit.export.height;s.count=a.edit.rects.len() as u32;s.selected=a.selected as u32;s.busy=u32::from(a.job.is_some());s.serial=a.serial;s.cap=a.cap;s.cap_state=a.cap_state;s.frame=a.image.as_ref().map_or(0,|i|i.frame);s.pw=a.image.as_ref().map_or(0,|i|i.w);s.ph=a.image.as_ref().map_or(0,|i|i.h);s.max_frame=0;s.source_max=0;s.progress=a.progress;s.exporting=u32::from(a.job.as_ref().is_some_and(|j|j.total.is_some()));s.preset=u32::try_from(a.edit.preset).unwrap_or(u32::MAX);s.margin=a.edit.margin;s.gap=a.edit.gap;s.effective=[0;4];s.codec=match a.edit.export.encoder{Encoder::Hevc=>0,Encoder::H264=>1,Encoder::Av1=>2};s.qp=a.edit.export.qp as u32;s.main_slot=a.edit.export.main_slot as u32;s.audio_count=1+a.edit.audio_choices().count() as u32;s.audio_choice=a.edit.audio_choices().position(|(slot,track,_)|a.edit.export.audio_slot==Some(slot)&&a.edit.export.audio_track==track).map_or(0,|i|i as u32+1);s.fps=a.edit.export.fps.map_or([0,1],|r|[r.num,r.den]);s.duration=a.edit.export.duration_ms.unwrap_or(0);s.policy=u32::from(a.edit.export.duration_policy==DurationPolicy::Longest);s.bg=a.edit.export.background.map(u32::from);
  put(&mut s.status,&a.status);put(&mut s.ff,&a.ff.to_string_lossy());s.notes[0]=0;
  if let Ok((p,info))=a.edit.project(){if let Ok(plan)=p.plan(&info,Path::new("preview.mp4")){s.max_frame=plan.frames-1;if a.edit.cells[a.selected].is_some(){let index=a.edit.cells[..a.selected].iter().filter(|c|c.is_some()).count();if let Some(slot)=plan.slots.get(index){let r=slot.crop;s.effective=[r.x,r.y,r.w,r.h];}}put(&mut s.notes,&plan.notes.join("\n"));}}
  for i in 0..4{s.occupied[i]=0;s.names[i][0]=0;s.rects[i]=[0;4];if let Some(r)=a.edit.rects.get(i){s.rects[i]=[r.x,r.y,r.w,r.h];}if let Some(Some(c))=a.edit.cells.get(i){s.occupied[i]=1;put(&mut s.names[i],&format!("{} | {}x{} | {}",c.source.path.file_name().unwrap_or_default().to_string_lossy(),c.info.width,c.info.height,c.info.codec));}}
@@ -254,6 +270,18 @@ fn put(dst:&mut [u8],s:&str){let mut n=s.len().min(dst.len()-1);while !s.is_char
  if let Some(c)=&a.edit.cells[a.selected]{let (w,h,_)=display_geometry(&c.info)?;s.media=[w,h];if let Ok(p)=source_view_project(&c.source,&c.info){if let Ok(plan)=p.plan(&[c.info.clone()],Path::new("source.mp4")){s.source_max=if c.source.kind==MediaKind::Still{0}else{plan.frames-1};}}let r=c.slot.crop.unwrap_or(PixelRect::new(0,0,w,h));s.crop=[r.x,r.y,r.w,r.h];s.fit=u32::from(c.slot.fit==Fit::Contain);s.trim=[c.slot.in_ms as i64,c.slot.out_ms.map_or(0,|v|v as i64),c.slot.offset_ms];s.eof=u32::from(c.slot.end_policy==EndPolicy::Freeze);}
  Ok(())
 })}
+/// Dynamic audio choices are read from the already-probed UI model, never from a new subprocess.
+#[no_mangle]pub extern "C" fn stack_audio_label(index:u32,out:*mut u8,cap:usize)->i32{
+ if out.is_null()||cap==0{return 0}
+ std::panic::catch_unwind(std::panic::AssertUnwindSafe(||APP.with_borrow(|a|{
+  let label=if index==0{"Mute".to_owned()}else{
+   let Some((slot,track,t))=a.edit.audio_choices().nth(index as usize-1)else{return 0};
+   let clean=|s:&str|s.chars().filter(|c|!c.is_control()).collect::<String>();
+   format!("{} / #{}  {}  {}  {}ch{}{}",(b'A'+slot as u8) as char,track+1,clean(&t.language),clean(&t.codec),t.channels,if t.start_ms.is_none(){" [no timestamp]"}else{""},if t.title.is_empty(){String::new()}else{format!(" - {}",clean(&t.title))})
+  };
+  put(unsafe{std::slice::from_raw_parts_mut(out,cap)},&label);1
+ }))).unwrap_or(0)
+}
 /// Snapshot supplied by the bridge is the last displayed frame, not a new plan.
 #[no_mangle]pub extern "C" fn stack_drop_target(s:*const Snapshot,x:f32,y:f32,w:f32,h:f32,px:f32,py:f32)->u32{
  if s.is_null(){return 0}
@@ -264,31 +292,37 @@ fn put(dst:&mut [u8],s:&str){let mut n=s.len().min(dst.len()-1);while !s.is_char
 #[no_mangle]pub extern "C" fn stack_image(out:*mut u8,cap:usize)->i32{boundary(|a|{let i=a.image.as_ref().ok_or("No current preview")?;if out.is_null()||cap<i.rgba.len(){return Err("image buffer too small".into())}unsafe{std::ptr::copy_nonoverlapping(i.rgba.as_ptr(),out,i.rgba.len())};Ok(())})}
 #[no_mangle]pub extern "C" fn stack_import(index:u32,path:*const c_char)->i32{boundary(|a|{
  let path=PathBuf::from(string(path)?);let source=Source{kind:kind(&path),path};let info=probe_media(&a.ff.with_file_name("ffprobe.exe"),&source)?;display_geometry(&info)?;if matches!(info.transfer.as_str(),"smpte2084"|"arib-std-b67"){return Err("HDR not supported".into())}
- a.change(|e|{let i=index as usize;let r=*e.rects.get(i).ok_or("invalid slot")?;e.cells[i]=Some(Cell{source,info,slot:Slot{source:i,rect:r,crop:None,fit:Fit::Cover,in_ms:0,out_ms:None,offset_ms:0,end_policy:EndPolicy::Background}});Ok(())})
+ a.change(|e|{let i=index as usize;let r=*e.rects.get(i).ok_or("invalid slot")?;if e.export.audio_slot==Some(i){e.mute();}e.cells[i]=Some(Cell{source,info,slot:Slot{source:i,rect:r,crop:None,fit:Fit::Cover,in_ms:0,out_ms:None,offset_ms:0,end_policy:EndPolicy::Background}});Ok(())})
 })}
 #[no_mangle]pub extern "C" fn stack_action(action:u32,x:i64,y:i64,z:i64,t:i64)->i32{boundary(|a|{
  let i=a.selected;
  match action{
  0=>{if x>=0&&(x as usize)<a.edit.rects.len(){if a.job.is_none(){a.select(x as usize);}}Ok(())},
- 1=>a.change(|e|{e.cells[i]=None;Ok(())}),
+ 1=>a.change(|e|{e.cells[i]=None;if e.export.audio_slot==Some(i){e.mute();}Ok(())}),
  2=>a.change(|e|e.preset(x as usize,y as u32,z as u32)),
  3=>a.change(|e|{let n=(x as u32,y as u32);e.rects=resize_spaced(&e.rects,(e.export.width,e.export.height),n,PRESETS.get(e.preset).copied(),(e.margin,e.gap))?;e.export.width=n.0;e.export.height=n.1;Ok(())}),
  4=>a.change(|e|{e.rects[i]=PixelRect::new(x as u32,y as u32,z as u32,t as u32);Ok(())}),
  5=>a.crop_change(|e|{let c=e.cells[i].as_mut().ok_or("empty slot")?;let (w,h,_)=display_geometry(&c.info)?;let r=PixelRect::new(x as u32,y as u32,z as u32,t as u32);validate_rects(&[r],w,h)?;c.slot.crop=Some(r);Ok(())}),
  6=>a.crop_change(|e|{let c=e.cells[i].as_mut().ok_or("empty slot")?;c.slot.crop=None;c.slot.fit=if x==0{Fit::Cover}else{Fit::Contain};Ok(())}),
  7=>a.change(|e|{if x<0||y<0{return Err("invalid trim".into())}let c=e.cells[i].as_mut().ok_or("empty slot")?;c.slot.in_ms=x as u64;c.slot.out_ms=(y>0).then_some(y as u64);c.slot.offset_ms=z;c.slot.end_policy=if t==0{EndPolicy::Background}else{EndPolicy::Freeze};Ok(())}),
- 8=>a.change(|e|{if t<0||t as usize>=e.cells.len()||z>=e.cells.len() as i64{return Err("Invalid main/audio slot".into())}e.export.encoder=match x{0=>Encoder::Hevc,1=>Encoder::H264,2=>Encoder::Av1,_=>return Err("invalid encoder".into())};e.export.qp=u8::try_from(y).ok().filter(|v|*v<=51).ok_or("QP 0..51")?;e.export.audio_slot=if z<0{None}else{Some(z as usize)};e.export.main_slot=t as usize;Ok(())}),
+ 8=>a.change(|e|{if t<0||t as usize>=e.cells.len(){return Err("Invalid main slot".into())}e.export.encoder=match x{0=>Encoder::Hevc,1=>Encoder::H264,2=>Encoder::Av1,_=>return Err("invalid encoder".into())};e.export.qp=u8::try_from(y).ok().filter(|v|*v<=51).ok_or("QP 0..51")?;e.export.main_slot=t as usize;Ok(())}),
  9=>a.change(|e|{e.export.fps=if x==0{None}else{let r=Rate{num:x as u32,den:y as u32};if !r.valid(){return Err("invalid FPS".into())}Some(r)};e.export.duration_ms=(z>0).then_some(z as u64);e.export.duration_policy=if t==0{DurationPolicy::Shortest}else{DurationPolicy::Longest};Ok(())}),
  10=>a.change_visual(|e|{if [x,y,z].iter().any(|v|!(0..=255).contains(v)){return Err("RGB must be 0..255".into())}e.export.background=[x as u8,y as u8,z as u8];Ok(())}),
  11=>a.start(true,x.max(0) as u32,PathBuf::from("preview.mp4"),false),
  12=>{if let Some(j)=&a.job{j.cancel.store(true,Ordering::Relaxed);}Ok(())},
  13|14=>{if a.job.is_some(){return Err("Busy".into())}let (from,to)=if action==13{(&mut a.undo,&mut a.redo)}else{(&mut a.redo,&mut a.undo)};if let Some(edit)=from.pop(){to.push(a.edit.clone());a.edit=edit;a.selected=a.selected.min(a.edit.rects.len()-1);a.invalidate()}Ok(())},
- 15=>a.change(|e|{let j=x as usize;if j>=e.cells.len(){return Err("invalid slot".into())}e.cells.swap(i,j);Ok(())}),
+ 15=>a.change(|e|{let j=x as usize;if j>=e.cells.len(){return Err("invalid slot".into())}e.cells.swap(i,j);if e.export.audio_slot==Some(i){e.export.audio_slot=Some(j)}else if e.export.audio_slot==Some(j){e.export.audio_slot=Some(i)}Ok(())}),
  16=>a.probe_capabilities(true),
  17=>a.change(|e|{if z!=0&&z!=1{return Err("invalid split axis".into())}e.rects=move_spaced_edge(&e.rects,(e.export.width,e.export.height),i,x,y,z==1,e.gap)?;Ok(())}),
  18=>a.source_view(x.max(0) as u32),
  19=>a.crop_change(|e|{let c=e.cells[i].as_mut().ok_or("empty slot")?;let (w,h,_)=display_geometry(&c.info)?;let old=c.slot.crop.unwrap_or(PixelRect::new(0,0,w,h));c.slot.crop=Some(adjust_crop(old,w,h,x,y,z)?);Ok(())}),
  20=>a.change_visual(|e|{let margin=u32::try_from(x).map_err(err)?;let gap=u32::try_from(y).map_err(err)?;e.spacing(margin,gap)}),
+ 21=>{
+  if a.job.is_some(){return Err("Wait for or cancel current operation".into())}
+  let mut e=a.edit.clone();e.set_audio(usize::try_from(x).map_err(err)?)?;
+  a.undo.push(a.edit.clone());if a.undo.len()>50{a.undo.remove(0);}a.redo.clear();a.edit=e;
+  a.status=if a.edit.export.audio_slot.is_none(){"Output audio: Mute".into()}else{"Output audio track selected (GPU preview unchanged)".into()};Ok(())
+ },
  _=>Err("invalid operation".into())}
 })}
 #[no_mangle]pub extern "C" fn stack_path(action:u32,path:*const c_char)->i32{boundary(|a|{
@@ -298,7 +332,7 @@ fn put(dst:&mut [u8],s:&str){let mut n=s.len().min(dst.len()-1);while !s.is_char
  1=>{let pr=serde_json::json!({"editor_version":1,"editor":a.edit});let mut f=fs::OpenOptions::new().create_new(true).write(true).open(p).map_err(err)?;f.write_all(&serde_json::to_vec_pretty(&pr).map_err(err)?).map_err(err)?;a.status="Project saved (no overwrite)".into();Ok(())},
  2=>{let bytes=fs::read(&p).map_err(err)?;let v:serde_json::Value=serde_json::from_slice(&bytes).map_err(err)?;
  if v["editor_version"].as_u64()==Some(1){let mut edit:Edit=serde_json::from_value(v["editor"].clone()).map_err(err)?;if !(1..=4).contains(&edit.rects.len())||edit.cells.len()!=edit.rects.len(){return Err("Invalid draft slots".into())}
- validate_rects(&edit.rects,edit.export.width,edit.export.height)?;for cell in edit.cells.iter_mut().flatten(){if cell.source.path.is_relative(){cell.source.path=p.parent().unwrap_or(Path::new(".")).join(&cell.source.path);}cell.info=probe_media(&a.ff.with_file_name("ffprobe.exe"),&cell.source)?;display_geometry(&cell.info)?;}
+ validate_rects(&edit.rects,edit.export.width,edit.export.height)?;for cell in edit.cells.iter_mut().flatten(){if cell.source.path.is_relative(){cell.source.path=p.parent().unwrap_or(Path::new(".")).join(&cell.source.path);}cell.info=probe_media(&a.ff.with_file_name("ffprobe.exe"),&cell.source)?;display_geometry(&cell.info)?;}edit.validate_audio()?;
  return a.change(|e|{*e=edit;Ok(())})}
  let mut pr:Project=serde_json::from_value(v).map_err(err)?;pr.validate_layout()?;for s in &mut pr.sources{if s.path.is_relative(){s.path=p.parent().unwrap_or(Path::new(".")).join(&s.path);}}
  let info=pr.sources.iter().map(|s|probe_media(&a.ff.with_file_name("ffprobe.exe"),s)).collect::<Result<Vec<_>>>()?;pr.plan(&info,Path::new("preview.mp4"))?;
@@ -395,6 +429,33 @@ pub fn selftest()->i32{
    if !progress.contains("progress=end")||export_progress(&progress,60)!=Some(99){return Err("export progress missing or incomplete".into())}Ok(())
   })();
   match timing{Ok(())=>summary.push_str("timing-audio: PASS, leading gap, freeze/offset trim, verified HEVC/AAC and final progress\n"),Err(e)=>{failures+=1;summary.push_str(&format!("timing-audio: FAIL: {e}\n"));}}
+  let multi_dir=report.join("multi-audio");fs::create_dir(&multi_dir).map_err(err)?;
+  let multi=(||->Result<()>{
+   let audio=multi_dir.join("two-audio.mp4");
+   let args=["-hide_banner","-nostdin","-n","-i",sources[0].path.to_str().ok_or("fixture path")?,"-f","lavfi","-i","sine=frequency=440:sample_rate=48000:duration=2","-f","lavfi","-i","sine=frequency=880:sample_rate=48000:duration=2","-map","0:v:0","-map","1:a:0","-map","2:a:0","-c:v","copy","-c:a","aac","-metadata:s:a:0","language=eng","-metadata:s:a:1","language=jpn",audio.to_str().ok_or("fixture path")?].map(str::to_owned);
+   run_process(&ff,&args,&multi_dir.join("fixture.log"),&stop)?;
+   let src=Source{path:audio,kind:MediaKind::Video};let m=probe_media(&fp,&src)?;
+   if m.audio_tracks.len()!=2||m.audio_tracks[0].language!="eng"||m.audio_tracks[1].language!="jpn"{return Err("Audio track enumeration/languages mismatch".into())}
+   let mut edit=Edit::new();edit.export=e.clone();edit.export.duration_ms=Some(2000);edit.rects=preset_layout(Preset::Horizontal2,960,540,0,0)?;
+   for (i,(src,m)) in [(sources[1].clone(),info[1].clone()),(src,m)].into_iter().enumerate(){edit.cells[i]=Some(Cell{source:src,info:m,slot:Slot{source:i,rect:edit.rects[i],crop:None,fit:Fit::Cover,in_ms:0,out_ms:None,offset_ms:0,end_policy:EndPolicy::Background}});}
+   if edit.audio_choices().count()!=2{return Err("Unexpected choices for silent + two-track video".into())}
+   edit.set_audio(2)?;if edit.export.audio_slot!=Some(1)||edit.export.audio_track!=1{return Err("Second track choice mismatch".into())}
+   edit=serde_json::from_slice(&serde_json::to_vec(&edit).map_err(err)?).map_err(err)?;edit.validate_audio()?;
+   let (p,ii)=edit.project()?;
+   let preview=preview_window_plan(&p,&ii,3,1,&multi_dir.join("preview.rgba"))?;
+   if preview.argv.iter().any(|v|v.contains(":a:1]")){return Err("Audio leaked into GPU preview".into())}
+   let out=multi_dir.join("export.mp4");
+   export_job(&ff,&fp,&p,&ii,&out,&multi_dir,&stop)?;
+   // Audio-only reference decode: count positive crossings in 0.5 s, away from AAC boundaries.
+   let pcm=command(&ff).args(["-v","error","-ss","0.5","-i"]).arg(&out).args(["-t","0.5","-map","0:a:0","-ac","1","-ar","48000","-f","s16le","-"]).output().map_err(err)?;
+   if !pcm.status.success()||pcm.stdout.len()!=48000{return Err("Audio reference decode failed".into())}
+   let samples=pcm.stdout.chunks_exact(2).map(|b|i16::from_le_bytes([b[0],b[1]])).collect::<Vec<_>>();
+   let crossings=samples.windows(2).filter(|s|s[0]<=0&&s[1]>0).count();
+   if !(430..=450).contains(&crossings){return Err(format!("Selected track expected 880 Hz, received {} Hz",crossings*2))}
+   fs::write(multi_dir.join("audio-result.txt"),format!("PASS: B / #2 jpn; measured {} Hz; single AAC stream; preview excludes audio",crossings*2)).map_err(err)?;
+   edit.set_audio(0)?;if edit.export.audio_slot.is_some()||edit.export.audio_track!=0{return Err("Mute failed".into())}Ok(())
+  })();
+  match multi{Ok(())=>summary.push_str("multi-audio: PASS, all tracks/languages, B #2 selection and roundtrip, 880 Hz AAC, Mute and independent preview plan\n"),Err(e)=>{failures+=1;summary.push_str(&format!("multi-audio: FAIL: {e}\n"));}}
   // Physical gap/margin pixels: check both GPU preview and independent decoded export,
   // including the temporal anchor which must match the same selected RGB.
   for (name,preset,enc,color,temporal) in [

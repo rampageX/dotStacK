@@ -75,8 +75,10 @@ pub struct ExportSettings{
     #[serde(default)]pub main_slot:usize,
     pub qp:u8,
     #[serde(default)]pub audio_slot:Option<usize>,
+    #[serde(default,skip_serializing_if="is_zero")]pub audio_track:usize,
     #[serde(default="black")]pub background:[u8;3],
 }
+fn is_zero(v:&usize)->bool{*v==0}
 fn black()->[u8;3]{[0,0,0]}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -86,7 +88,16 @@ pub struct MediaInfo {
     pub width:u32,pub height:u32,pub duration_ms:Option<u64>,pub fps:Option<Rate>,pub sar:String,
     pub rotation:i32,pub transfer:String,pub colorspace:String,pub primaries:String,pub range:String,pub codec:String,
     pub attached_picture:bool,pub alpha:bool,
-    pub audio_start_ms:Option<i64>,pub video_start_ms:i64,
+    pub audio_start_ms:Option<i64>,#[serde(default)]pub audio_tracks:Vec<AudioTrack>,pub video_start_ms:i64,
+}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+pub struct AudioTrack {pub codec:String,pub channels:u32,pub language:String,pub title:String,pub start_ms:Option<i64>}
+impl MediaInfo{
+    pub fn audio_start(&self,index:usize)->Result<i64>{
+        // Preserve the M1 first-track contract and legacy serialized metadata.
+        let start=if index==0&&self.audio_tracks.is_empty(){self.audio_start_ms}else{self.audio_tracks.get(index).ok_or("selected audio track does not exist")?.start_ms};
+        start.ok_or("selected slot has no audio or unknown audio start".into())
+    }
 }
 #[derive(Clone,Debug,Serialize)]
 pub struct ResolvedSlot {pub source:usize,pub display_width:u32,pub display_height:u32,pub rotate_clockwise:u32,pub color_defaults:String,pub crop:PixelRect,pub rect:PixelRect,pub in_ms:u64,pub end_ms:Option<u64>,pub offset_ms:i64,pub start_frame:u32,pub skip_frames:u32,pub end_frame:Option<u32>,pub end_policy:EndPolicy}
@@ -312,15 +323,15 @@ impl Project {
         if let Some(i)=e.audio_slot{
             let s=&slots[i];let m=&info[s.source];
             if self.sources[s.source].kind!=MediaKind::Video{return Err("audio slot must be a video".into())}
-            let audio_start=m.audio_start_ms.ok_or("selected slot has no audio or unknown audio start")?;
+            let audio_start=m.audio_start(e.audio_track)?;let track=e.audio_track;
             let delta=(audio_start as f64-m.video_start_ms as f64)/1000.;
             let skip=fps.seconds(s.skip_frames);
             let start=s.in_ms as f64/1000.+skip;
             let end=s.end_ms.unwrap() as f64/1000.;
             let delay_samples=(fps.seconds(s.start_frame)*48000.).round() as u64;
             let target_samples=(fps.seconds(frames)*48000.).round() as u64;
-            g.push(format!("[{i}:a:0]asetpts=PTS-STARTPTS+({delta:.6})/TB,aresample=48000:async=1:first_pts=0,atrim=start={start:.6}:end={end:.6},asetpts=PTS-STARTPTS,adelay={delay_samples}S:all=1,apad,atrim=end_sample={target_samples},asetpts=N/SR/TB[a]"));
-            notes.push(format!("Audio: only slot {i}; first audio stream, AAC, align to quantized video timeline and pad silence"));
+            g.push(format!("[{i}:a:{track}]asetpts=PTS-STARTPTS+({delta:.6})/TB,aresample=48000:async=1:first_pts=0,atrim=start={start:.6}:end={end:.6},asetpts=PTS-STARTPTS,adelay={delay_samples}S:all=1,apad,atrim=end_sample={target_samples},asetpts=N/SR/TB[a]"));
+            notes.push(format!("Audio: only slot {i}; {}, AAC, align to quantized video timeline and pad silence",if track==0{"first audio stream".into()}else{format!("audio stream {}",track+1)}));
         }
         let graph=g.join(";");
         extend(&mut argv,&["-filter_complex",&graph,"-map","[v]"]);
@@ -343,7 +354,11 @@ pub fn probe_media(ffprobe:&Path,src:&Source)->Result<MediaInfo>{
     let s=streams.iter().find(|v|v["codec_type"].as_str()==Some("video")).ok_or("no video stream")?;
     let start_ms=|v:&serde_json::Value|v["start_time"].as_str().and_then(|s|s.parse::<f64>().ok()).filter(|x|x.is_finite()&&x.abs()<1e9).map(|x|(x*1000.).round() as i64);
     let video_start_ms=start_ms(s).unwrap_or(0);
-    let audio_start_ms=streams.iter().find(|v|v["codec_type"].as_str()==Some("audio")).and_then(start_ms);
+    let audio_tracks=streams.iter().filter(|v|v["codec_type"].as_str()==Some("audio")).map(|v|AudioTrack{
+        codec:v["codec_name"].as_str().unwrap_or("unknown").into(),channels:v["channels"].as_u64().and_then(|n|u32::try_from(n).ok()).unwrap_or(0),
+        language:v["tags"]["language"].as_str().unwrap_or("und").into(),title:v["tags"]["title"].as_str().or(v["tags"]["handler_name"].as_str()).unwrap_or("").into(),start_ms:start_ms(v),
+    }).collect::<Vec<_>>();
+    let audio_start_ms=audio_tracks.first().and_then(|v|v.start_ms);
     let num=|k:&str|s[k].as_u64().and_then(|v|u32::try_from(v).ok()).unwrap_or(0);
     let strval=|k:&str|s[k].as_str().unwrap_or("").to_string();
     let duration=s["duration"].as_str().or(v["format"]["duration"].as_str()).and_then(|d|d.parse::<f64>().ok()).filter(|d|d.is_finite()&&*d>0.&&*d<1e9).map(|d|(d*1000.).floor() as u64);
@@ -358,13 +373,13 @@ pub fn probe_media(ffprobe:&Path,src:&Source)->Result<MediaInfo>{
     if src.kind==MediaKind::Gif&&codec!="gif" {return Err("GIF slot requires GIF input".into())}
     if src.kind==MediaKind::Video&&matches!(codec.as_str(),"gif"|"png"|"mjpeg"|"bmp"|"webp"){return Err("image/GIF must use explicit media kind".into())}
     if src.kind==MediaKind::Still&&!matches!(codec.as_str(),"png"|"mjpeg"|"bmp"|"webp"){return Err("unsupported still format".into())}
-    Ok(MediaInfo{width:num("width"),height:num("height"),duration_ms:duration,fps:Rate::parse(&strval("avg_frame_rate")),sar:strval("sample_aspect_ratio"),rotation,transfer:strval("color_transfer"),colorspace:strval("color_space"),primaries:strval("color_primaries"),range:strval("color_range"),codec,attached_picture:s["disposition"]["attached_pic"].as_u64()==Some(1),alpha,audio_start_ms,video_start_ms})
+    Ok(MediaInfo{width:num("width"),height:num("height"),duration_ms:duration,fps:Rate::parse(&strval("avg_frame_rate")),sar:strval("sample_aspect_ratio"),rotation,transfer:strval("color_transfer"),colorspace:strval("color_space"),primaries:strval("color_primaries"),range:strval("color_range"),codec,attached_picture:s["disposition"]["attached_pic"].as_u64()==Some(1),alpha,audio_start_ms,audio_tracks,video_start_ms})
 }
 #[cfg(test)]
 mod tests{
     use super::*;
-    fn info()->MediaInfo{MediaInfo{width:1920,height:1080,duration_ms:Some(10000),fps:Some(Rate{num:30000,den:1001}),sar:"1:1".into(),rotation:0,transfer:"bt709".into(),colorspace:"bt709".into(),primaries:"bt709".into(),range:"tv".into(),codec:"hevc".into(),attached_picture:false,alpha:false,audio_start_ms:None,video_start_ms:0}}
-    fn project()->Project{Project{version:1,sources:vec![Source{path:"中文 space.mp4".into(),kind:MediaKind::Video}],slots:vec![Slot{source:0,rect:PixelRect::new(0,0,960,1080),crop:None,fit:Fit::Cover,in_ms:1000,out_ms:Some(6000),offset_ms:0,end_policy:EndPolicy::Background},Slot{source:0,rect:PixelRect::new(960,0,960,1080),crop:None,fit:Fit::Cover,in_ms:0,out_ms:None,offset_ms:0,end_policy:EndPolicy::Background}],export:ExportSettings{width:1920,height:1080,encoder:Encoder::Hevc,fps:None,duration_ms:None,duration_policy:DurationPolicy::Shortest,main_slot:0,qp:20,audio_slot:None,background:[0,0,0]}}}
+    fn info()->MediaInfo{MediaInfo{width:1920,height:1080,duration_ms:Some(10000),fps:Some(Rate{num:30000,den:1001}),sar:"1:1".into(),rotation:0,transfer:"bt709".into(),colorspace:"bt709".into(),primaries:"bt709".into(),range:"tv".into(),codec:"hevc".into(),attached_picture:false,alpha:false,audio_start_ms:None,audio_tracks:vec![],video_start_ms:0}}
+    fn project()->Project{Project{version:1,sources:vec![Source{path:"中文 space.mp4".into(),kind:MediaKind::Video}],slots:vec![Slot{source:0,rect:PixelRect::new(0,0,960,1080),crop:None,fit:Fit::Cover,in_ms:1000,out_ms:Some(6000),offset_ms:0,end_policy:EndPolicy::Background},Slot{source:0,rect:PixelRect::new(960,0,960,1080),crop:None,fit:Fit::Cover,in_ms:0,out_ms:None,offset_ms:0,end_policy:EndPolicy::Background}],export:ExportSettings{width:1920,height:1080,encoder:Encoder::Hevc,fps:None,duration_ms:None,duration_policy:DurationPolicy::Shortest,main_slot:0,qp:20,audio_slot:None,audio_track:0,background:[0,0,0]}}}
     #[test]fn gpu_device_selection_is_not_vulkan_index(){let p=project();let plan=p.plan(&[info()],Path::new("out.mp4")).unwrap();let devices=plan.argv.windows(2).filter(|a|a[0]=="-init_hw_device").map(|a|a[1].as_str()).collect::<Vec<_>>();assert_eq!(devices,["vulkan=vk:NVIDIA,disable_multiplane=1,disable_host_image_copy=1","cuda=cu@vk"]);assert!(plan.argv.windows(2).any(|a|a[0]=="-hwaccel_device"&&a[1]=="cu"));}
     #[test]fn preview_keeps_nvidia_device_and_one_readback(){let p=project();let plan=crate::m2::preview_plan(&p,&[info()],3,Path::new("preview.rgba")).unwrap();assert!(plan.argv.contains(&NVIDIA_VULKAN_DEVICE.to_string()));assert!(plan.argv.contains(&CUDA_FROM_VULKAN.to_string()));let g=plan.argv.windows(2).find(|a|a[0]=="-filter_complex").unwrap()[1].as_str();assert_eq!(g.matches("hwdownload").count(),1);assert!(g.contains("scale_cuda=w=960:h=540:format=nv12:passthrough=0,hwdownload"));assert!(!plan.argv.iter().any(|x|x.ends_with("_nvenc")));assert_eq!(plan.frame,3);}
     #[test]fn center_half_and_rate(){let p=project();let plan=p.plan(&[info()],Path::new("out.mp4")).unwrap();assert_eq!(plan.slots[0].crop,PixelRect::new(480,0,960,1080));assert_eq!(plan.frames,149);assert_eq!(plan.fps.text(),"30000/1001");assert_eq!(plan.argv.iter().filter(|v|v.as_str()=="中文 space.mp4").count(),2);assert!(!plan.graph.contains("hwdownload"));assert!(plan.graph.contains("fit_mode=contain"));}
@@ -376,6 +391,22 @@ mod tests{
         let mut i=info();i.audio_start_ms=Some(0);let plan=p.plan(&[i],Path::new("out.mp4")).unwrap();
         assert_eq!(plan.slots[0].start_frame,15);assert_eq!(plan.slots[1].skip_frames,15);assert_eq!(plan.frames,285);
         assert_eq!(plan.depth,8);assert!(plan.audio);assert!(plan.graph.contains("adelay=24000S"));assert!(plan.graph.contains("tpad=start=15"));assert!(!plan.graph.contains("hwdownload"));assert!(plan.graph.contains("format=nv12"));
+    }
+    #[test]fn explicit_audio_track_and_legacy_default(){
+        let mut p=project();p.export.audio_slot=Some(1);
+        let mut m=info();m.audio_start_ms=Some(0);
+        let legacy=p.plan(&[m.clone()],Path::new("out.mp4")).unwrap();
+        m.audio_tracks=vec![AudioTrack{codec:"aac".into(),channels:2,language:"eng".into(),title:"Main".into(),start_ms:Some(0)},AudioTrack{codec:"aac".into(),channels:6,language:"jpn".into(),title:"Alt".into(),start_ms:Some(250)}];
+        let first=p.plan(&[m.clone()],Path::new("out.mp4")).unwrap();
+        assert_eq!(legacy.graph,first.graph);assert_eq!(legacy.argv,first.argv);
+        let old=serde_json::to_string(&p).unwrap();assert!(!old.contains("audio_track"));assert_eq!(serde_json::from_str::<Project>(&old).unwrap().export.audio_track,0);
+        p.export.audio_track=1;let second=p.plan(&[m.clone()],Path::new("out.mp4")).unwrap();
+        assert!(second.graph.contains("[1:a:1]asetpts=PTS-STARTPTS+(0.250000)/TB"));
+        assert_eq!(first.graph.split(";[1:a:").next(),second.graph.split(";[1:a:").next());
+        assert_eq!(serde_json::from_str::<Project>(&serde_json::to_string(&p).unwrap()).unwrap().export.audio_track,1);
+        p.export.audio_track=2;assert!(p.plan(&[m.clone()],Path::new("out.mp4")).is_err());
+        p.export.audio_track=1;m.audio_tracks[1].start_ms=None;assert!(p.plan(&[m.clone()],Path::new("out.mp4")).is_err());
+        p.export.audio_slot=None;assert!(!p.plan(&[m],Path::new("out.mp4")).unwrap().audio);
     }
     #[test]fn normalize_geometry_and_defaults(){
         let mut i=info();i.width=720;i.height=480;i.sar="8:9".into();i.rotation=90;

@@ -109,7 +109,7 @@ pub fn decoder_error(log:&str,p:&Project,info:&[MediaInfo])->Option<String>{
 pub fn source_view_project(source:&Source,info:&MediaInfo)->Result<Project>{
     let (w,h,_)=display_geometry(info)?;
     let video=source.kind==MediaKind::Video;
-    let p=Project{version:1,sources:vec![source.clone()],slots:vec![Slot{source:0,rect:PixelRect::new(0,0,w,h),crop:None,fit:Fit::Contain,in_ms:0,out_ms:None,offset_ms:0,end_policy:EndPolicy::Background}],export:ExportSettings{width:w,height:h,encoder:Encoder::Hevc,fps:if video{None}else{Some(Rate{num:30,den:1})},duration_ms:if video{None}else{Some(1000)},duration_policy:DurationPolicy::Shortest,main_slot:0,qp:22,audio_slot:None,background:[0,0,0]}};
+    let p=Project{version:1,sources:vec![source.clone()],slots:vec![Slot{source:0,rect:PixelRect::new(0,0,w,h),crop:None,fit:Fit::Contain,in_ms:0,out_ms:None,offset_ms:0,end_policy:EndPolicy::Background}],export:ExportSettings{width:w,height:h,encoder:Encoder::Hevc,fps:if video{None}else{Some(Rate{num:30,den:1})},duration_ms:if video{None}else{Some(1000)},duration_policy:DurationPolicy::Shortest,main_slot:0,qp:22,audio_slot:None,audio_track:0,background:[0,0,0]}};
     p.validate_layout()?;Ok(p)
 }
 pub fn validate_rects(rects:&[PixelRect],w:u32,h:u32)->Result<()> {
@@ -305,7 +305,7 @@ mod tests{
     #[test]fn capability_uses_same_device_and_depth(){for enc in [Encoder::H264,Encoder::Hevc,Encoder::Av1]{let a=capability_args(enc);assert!(a.contains(&NVIDIA_VULKAN_DEVICE.to_string()));assert!(a.contains(&CUDA_FROM_VULKAN.to_string()));assert!(a.contains(&enc.name().to_string()));assert!(a.contains(&format!("format={},hwupload",if enc==Encoder::H264{"nv12"}else{"p010le"})));assert!(!a.iter().any(|s|s.contains("hwdownload")));}}
     #[test]fn strict_and_source_view(){
         let src=Source{path:"sample.mp4".into(),kind:MediaKind::Video};
-        let info=MediaInfo{width:640,height:480,duration_ms:Some(2000),fps:Some(Rate{num:30,den:1}),sar:"1:1".into(),rotation:0,transfer:"bt709".into(),colorspace:"bt709".into(),primaries:"bt709".into(),range:"tv".into(),codec:"av1".into(),attached_picture:false,alpha:false,audio_start_ms:None,video_start_ms:0};
+        let info=MediaInfo{width:640,height:480,duration_ms:Some(2000),fps:Some(Rate{num:30,den:1}),sar:"1:1".into(),rotation:0,transfer:"bt709".into(),colorspace:"bt709".into(),primaries:"bt709".into(),range:"tv".into(),codec:"av1".into(),attached_picture:false,alpha:false,audio_start_ms:None,audio_tracks:vec![],video_start_ms:0};
         let p=source_view_project(&src,&info).unwrap();
         let plan=preview_plan(&p,&[info.clone()],0,Path::new("x.rgba")).unwrap();
         let last=preview_window_plan(&p,&[info.clone()],59,5,Path::new("x.rgba")).unwrap();
