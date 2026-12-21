@@ -21,6 +21,8 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cmake --build ui-build --config Release --parallel 4
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ctest --test-dir ui-build -C Release --output-on-failure
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Rust + CUI GUI
         env:
           DOTSTACK_BUILD_ID: ${{ github.sha }}
@@ -29,10 +31,14 @@ jobs:
           $env:CUI_LIB_DIR = (Resolve-Path ui-build/lib).Path
           cargo build --release --locked --features ui --bin dotstack
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Verify embedded dotStacK icon
+        run: |
+          python ui/make_icon.py ui-build/lib --verify-exe target/release/dotstack.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Package portable M2 test
         run: |
           New-Item -ItemType Directory package
-          Copy-Item target/release/dotstack.exe,target/release/dotstack-m1.exe,run-m2-preview.cmd,run-m13.cmd,run-m13-color.cmd,docs/M2.md,docs/M13.md -Destination package
+          Copy-Item target/release/dotstack.exe,target/release/dotstack-m1.exe,run-m2-preview.cmd,run-m13.cmd,run-m13-color.cmd,docs/M2.md,docs/M13.md,ui-build/lib/dotstack.ico,ui-build/lib/dotstack-logo.png -Destination package
           Set-Content -Path package/build-id.txt -Value "${{ github.sha }}"
       - uses: actions/upload-artifact@v4
         with:

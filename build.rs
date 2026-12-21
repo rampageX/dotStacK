@@ -8,6 +8,10 @@ fn main() {
         println!("cargo:rerun-if-changed={}",file.display());
         println!("cargo:rustc-link-lib=static={lib}");
     }
+    let resource=dir.join("dotstack.res");
+    assert!(resource.is_file(),"missing {}",resource.display());
+    println!("cargo:rerun-if-changed={}",resource.display());
+    println!("cargo:rustc-link-arg-bin=dotstack={}",resource.display());
     println!("cargo:rustc-link-search=native={}",dir.display());
     for lib in ["user32","gdi32","opengl32","shell32","imm32","dwmapi","comdlg32","ole32","advapi32","uuid"] { println!("cargo:rustc-link-lib=dylib={lib}"); }
 }

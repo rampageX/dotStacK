@@ -23,3 +23,25 @@ target_link_libraries(cui_bridge PRIVATE cui::cui)
 if(MSVC)
   target_compile_options(cui_bridge PRIVATE /utf-8 /Gy /Gw)
 endif()
+
+
+# Build-time icon generation and a real PE resource, independent of runtime files.
+if(WIN32)
+  enable_language(RC)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  set(ICON_DIR "${CMAKE_BINARY_DIR}/lib")
+  file(MAKE_DIRECTORY "${ICON_DIR}")
+  add_custom_command(OUTPUT "${ICON_DIR}/dotstack.ico" "${ICON_DIR}/dotstack-logo.png" "${ICON_DIR}/dotstack.rc"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/make_icon.py" "${ICON_DIR}"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/make_icon.py" VERBATIM)
+  add_custom_command(OUTPUT "${ICON_DIR}/dotstack.res"
+    COMMAND "${CMAKE_RC_COMPILER}" /fo "${ICON_DIR}/dotstack.res" "${ICON_DIR}/dotstack.rc"
+    WORKING_DIRECTORY "${ICON_DIR}"
+    DEPENDS "${ICON_DIR}/dotstack.rc" "${ICON_DIR}/dotstack.ico" VERBATIM)
+  add_custom_target(dotstack_icon ALL DEPENDS "${ICON_DIR}/dotstack.res")
+  add_dependencies(cui_bridge dotstack_icon)
+endif()
+enable_testing()
+add_executable(dotstack_layout_test test_inspector_layout.c)
+target_compile_features(dotstack_layout_test PRIVATE c_std_99)
+add_test(NAME inspector_layout COMMAND dotstack_layout_test)

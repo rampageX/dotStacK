@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include "inspector_layout.h"
 typedef struct {
  uint32_t w,h,count,selected,busy,serial,pw,ph,cap,cap_state,frame,max_frame,codec,qp,main_slot;
  int32_t audio_slot; uint32_t fps[2]; uint64_t duration; uint32_t policy,bg[3];
@@ -120,9 +121,36 @@ static void canvas_input(cui_ctx *ui,window *w,cui_canvas_result result){
   w->dragging=0;
  }
 }
-static void inputs4(cui_ctx *ui,char a[4][24],const char *id){
- const char *labels[]={"X","Y","W","H"};cui_push_id(ui,id);
- cui_row(ui,.width=CUI_FILL,.gap=4){for(int i=0;i<4;i++){cui_push_id_int(ui,i);cui_column(ui,.width=CUI_FILL,.gap=2){cui_text(ui,labels[i],.color=CUI_COLOR_TEXT_SECONDARY);cui_input(ui,"v",a[i],24,.width=CUI_FILL);}cui_pop_id(ui);}}cui_pop_id(ui);
+static void labeled_inputs(cui_ctx *ui,char *const *values,const char *const *labels,int count,const char *id,float panel){
+ int columns=inspector_columns(panel,count);
+ float width=inspector_field_width(panel,columns);
+ cui_push_id(ui,id);
+ for(int i=0;i<count;i+=columns){
+  cui_row(ui,.width=CUI_FILL,.gap=INSPECTOR_FIELD_GAP){
+   for(int j=i;j<count&&j<i+columns;j++){
+    cui_push_id_int(ui,j);
+    cui_column(ui,.width=CUI_PX(width),.gap=2){
+     cui_text(ui,labels[j],.width=CUI_FILL,.color=CUI_COLOR_TEXT_SECONDARY);
+     cui_input(ui,"v",values[j],24,.width=CUI_PX(width));
+    }
+    cui_pop_id(ui);
+   }
+  }
+ }
+ cui_pop_id(ui);
+}
+static void inputs4(cui_ctx *ui,char a[4][24],const char *id,float panel){
+ const char *labels[]={"X","Y","Width","Height"};
+ char *values[]={a[0],a[1],a[2],a[3]};
+ labeled_inputs(ui,values,labels,4,id,panel);
+}
+static void paint_logo(cui_ctx *ui,cui_rect r,void *data){
+ (void)data;
+ float scale=fminf(r.w,r.h)/32.0f, x=r.x+(r.w-32*scale)/2,y=r.y+(r.h-32*scale)/2;
+ cui_color red=CUI_RGBA(0xe63b45ff);cui_corners round=CUI_CORNERS(1.25f*scale);
+ cui_draw_rect(ui,(cui_rect){x+2*scale,y+2*scale,13*scale,28*scale},round,red);
+ cui_draw_rect(ui,(cui_rect){x+17*scale,y+2*scale,13*scale,13*scale},round,red);
+ cui_draw_rect(ui,(cui_rect){x+17*scale,y+17*scale,13*scale,13*scale},round,red);
 }
 static void frame(cui_ctx *ui,void *data){
  window *w=data;snapshot *s=&w->s;
@@ -152,8 +180,10 @@ static void frame(cui_ctx *ui,void *data){
   if(w->selected!=s->selected)w->source_time=0;if(s->view)w->source_time=(float)s->frame;
   fields(w);w->serial=s->serial;w->selected=s->selected;w->first=false;
  }
+ float panel=inspector_width(cui_viewport_size(ui).x);
  cui_column(ui,.width=CUI_FILL,.height=CUI_FILL,.pad=12,.gap=8,.bg=CUI_COLOR_BACKGROUND){
-  cui_row(ui,.width=CUI_FILL,.gap=8){
+  cui_row(ui,.width=CUI_FILL,.gap=8,.align=CUI_ALIGN_CENTER){
+   cui_canvas(ui,"brand",CUI_PX(28),CUI_PX(28),paint_logo,NULL,0);
    cui_text(ui,"dotStacK  /  M2",.font=CUI_FONT_MEDIUM,.width=CUI_FILL,.color=CUI_COLOR_ACCENT);
    if(cui_button(ui,"Open project",.disabled=s->busy))dialog(w,2);
    if(cui_button(ui,"Save project",.disabled=s->busy))dialog(w,1);
@@ -199,8 +229,8 @@ static void frame(cui_ctx *ui,void *data){
      cui_text(ui,s->view?"Source: left draw / right move / wheel zoom / amber actual":w->tex?"GPU composite / bounded display readback":"Layout view / no current preview",.width=CUI_FILL,.color=CUI_COLOR_TEXT_SECONDARY);
     }
    }
-   cui_scroll(ui,.id="inspector",.width=CUI_PX(320),.height=CUI_FILL){
-    cui_column(ui,.width=CUI_FILL,.gap=7,.pad=8,.bg=CUI_COLOR_SURFACE_RAISED){
+   cui_scroll(ui,.id="inspector",.width=CUI_PX(panel),.height=CUI_FILL){
+    cui_column(ui,.width=CUI_FILL,.gap=7,.pad=8,.pad_left=INSPECTOR_PAD_LEFT,.pad_right=INSPECTOR_PAD_RIGHT,.bg=CUI_COLOR_SURFACE_RAISED){
      cui_text(ui,"Selected source",.font=CUI_FONT_MEDIUM,.color=CUI_COLOR_ACCENT);
      cui_text(ui,s->occupied[s->selected]?s->names[s->selected]:"Drop a file onto a tile or select Import",.width=CUI_FILL);
      cui_row(ui,.width=CUI_FILL,.gap=5){
@@ -209,26 +239,29 @@ static void frame(cui_ctx *ui,void *data){
      }
      cui_row(ui,.width=CUI_FILL,.gap=4){cui_select(ui,"swap",slots,4,&w->swap,.width=CUI_FILL);if(cui_button(ui,"Swap source",.disabled=s->busy))stack_action(15,w->swap,0,0,0);}
      cui_text(ui,"Layout rectangle (even pixels)",.font=CUI_FONT_MEDIUM);
-     inputs4(ui,w->rect,"rect");
+     inputs4(ui,w->rect,"rect",panel);
      if(cui_button(ui,"Apply rectangle",.disabled=s->busy))stack_action(4,num(w->rect[0]),num(w->rect[1]),num(w->rect[2]),num(w->rect[3]));
      cui_text(ui,"Source crop (upright square pixels)",.font=CUI_FONT_MEDIUM);
      if(cui_button(ui,"GPU source / draw crop",.disabled=s->busy||!s->occupied[s->selected]))stack_action(18,(int64_t)fminf(w->source_time,s->source_max),0,0,0);
-     inputs4(ui,w->crop,"crop");
+     inputs4(ui,w->crop,"crop",panel);
      if(cui_button(ui,"Apply crop",.disabled=s->busy||!s->occupied[s->selected]))stack_action(5,num(w->crop[0]),num(w->crop[1]),num(w->crop[2]),num(w->crop[3]));
      cui_select(ui,"fit",fits,2,&w->fit,.width=CUI_FILL);
      if(cui_button(ui,"Reset crop / apply fit",.disabled=s->busy))stack_action(6,w->fit,0,0,0);
-     cui_text(ui,"Time (ms; out 0 = source end)",.font=CUI_FONT_MEDIUM);
-     cui_row(ui,.width=CUI_FILL,.gap=4){cui_input(ui,"in",w->trim[0],24,.width=CUI_FILL,.suffix="In");cui_input(ui,"out",w->trim[1],24,.width=CUI_FILL,.suffix="Out");cui_input(ui,"offset",w->trim[2],24,.width=CUI_FILL,.suffix="Shift");}
+     cui_text(ui,"Time (ms; out 0 = source end)",.width=CUI_FILL,.font=CUI_FONT_MEDIUM);
+     const char *trim_labels[]={"In (ms)","Out (ms)","Shift (ms)"};char *trim_values[]={w->trim[0],w->trim[1],w->trim[2]};
+     labeled_inputs(ui,trim_values,trim_labels,3,"trim",panel);
      cui_select(ui,"end",ends,2,&w->eof,.width=CUI_FILL);
      if(cui_button(ui,"Apply time",.disabled=s->busy))stack_action(7,num(w->trim[0]),num(w->trim[1]),num(w->trim[2]),w->eof);
      cui_text(ui,"Output",.font=CUI_FONT_MEDIUM,.color=CUI_COLOR_ACCENT);
      cui_select(ui,"codec",codecs,3,&w->codec,.width=CUI_FILL);
      char caps[96];snprintf(caps,sizeof(caps),"NVENC  HEVC %s  H264 %s  AV1 %s",s->cap&1?"OK":s->cap_state==2?"N/A":s->cap_state==1?"...":"--",s->cap&2?"OK":s->cap_state==2?"N/A":s->cap_state==1?"...":"--",s->cap&4?"OK":s->cap_state==2?"N/A":s->cap_state==1?"...":"--");cui_text(ui,caps,.width=CUI_FILL,.color=CUI_COLOR_TEXT_SECONDARY);
      cui_input(ui,"qp",w->qp,24,.width=CUI_FILL,.suffix="QP");
-     cui_row(ui,.width=CUI_FILL,.gap=5){cui_select(ui,"audio",audio,5,&w->audio,.width=CUI_FILL);cui_select(ui,"main",slots,s->count,&w->main,.width=CUI_FILL);}
+     cui_select(ui,"audio",audio,5,&w->audio,.width=CUI_FILL,.label="Audio source (first track)");
+     cui_select(ui,"main",slots,s->count,&w->main,.width=CUI_FILL,.label="Main video");
      if(cui_button(ui,"Apply codec / audio / main",.disabled=s->busy))stack_action(8,w->codec,num(w->qp),w->audio-1,w->main);
-     cui_text(ui,"CFR (0 = main) / duration ms (0 = auto)");
-     cui_row(ui,.width=CUI_FILL,.gap=4){cui_input(ui,"fpsn",w->fpsn,24,.width=CUI_FILL);cui_input(ui,"fpsd",w->fpsd,24,.width=CUI_FILL);cui_input(ui,"duration",w->duration,24,.width=CUI_FILL);}
+     cui_text(ui,"CFR (0 = main) / duration ms (0 = auto)",.width=CUI_FILL);
+     const char *timing_labels[]={"FPS numerator","FPS denominator","Duration (ms)"};char *timing_values[]={w->fpsn,w->fpsd,w->duration};
+     labeled_inputs(ui,timing_values,timing_labels,3,"timing",panel);
      cui_select(ui,"duration policy",policies,2,&w->policy,.width=CUI_FILL);
      if(cui_button(ui,"Apply timing",.disabled=s->busy))stack_action(9,num(w->fpsn),num(w->fpsd),num(w->duration),w->policy);
      cui_text(ui,s->notes,.width=CUI_FILL,.color=CUI_COLOR_TEXT_SECONDARY);
@@ -249,6 +282,12 @@ int stack_cui_run(void){
  window w={0};w.first=true;w.preset=1;strcpy(w.margin,"0");strcpy(w.gap,"0");
  cui_app_desc d={.title="dotStacK - M2 UI test",.width=1180,.height=760,.min_width=950,.min_height=600,.theme=CUI_THEME_DARK,.renderer=CUI_RENDERER_OPENGL,.continuous=true};
  w.app=cui_app_create(&d);if(!w.app)return 1;
+ HWND hwnd=(HWND)cui_app_native_window(w.app);
+ HINSTANCE instance=GetModuleHandleW(NULL);
+ HICON large=(HICON)LoadImageW(instance,MAKEINTRESOURCEW(101),IMAGE_ICON,GetSystemMetrics(SM_CXICON),GetSystemMetrics(SM_CYICON),LR_SHARED);
+ HICON small=(HICON)LoadImageW(instance,MAKEINTRESOURCEW(101),IMAGE_ICON,GetSystemMetrics(SM_CXSMICON),GetSystemMetrics(SM_CYSMICON),LR_SHARED);
+ if(large)SendMessageW(hwnd,WM_SETICON,ICON_BIG,(LPARAM)large);
+ if(small)SendMessageW(hwnd,WM_SETICON,ICON_SMALL,(LPARAM)small);
  cui_set_input_hook(cui_app_ui(w.app),crop_input_hook,&w);
  while(cui_app_frame(w.app)){frame(cui_app_ui(w.app),&w);cui_end_frame(cui_app_ui(w.app));}
  cui_set_input_hook(cui_app_ui(w.app),NULL,NULL);
