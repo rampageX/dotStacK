@@ -12,7 +12,7 @@ fn tail(path:&Path)->std::io::Result<String>{
  let mut buf=Vec::new();f.read_to_end(&mut buf)?;Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 fn root()->PathBuf{std::env::current_exe().ok().and_then(|p|p.parent().map(Path::to_path_buf)).unwrap_or_else(||PathBuf::from("."))}
-fn tools()->PathBuf{let p=root().join("ffmpeg-path.txt");fs::read_to_string(p).ok().map(|s|PathBuf::from(s.trim())).filter(|p|p.is_file()).unwrap_or_else(||PathBuf::from(r"E:\EnCoder\FFMpeg\git\bin\ffmpeg.exe"))}
+fn tools()->PathBuf{let p=root().join("ffmpeg-path.txt");fs::read_to_string(p).ok().map(|s|PathBuf::from(s.trim())).filter(|p|p.is_file()).unwrap_or_else(||root().join("ffmpeg.exe"))}
 fn kind(p:&Path)->MediaKind{match p.extension().and_then(|s|s.to_str()).unwrap_or("").to_ascii_lowercase().as_str(){"gif"=>MediaKind::Gif,"png"|"jpg"|"jpeg"|"bmp"|"webp"|"tiff"=>MediaKind::Still,_=>MediaKind::Video}}
 fn settings()->ExportSettings{default_export()}
 #[derive(Clone,serde::Serialize,serde::Deserialize)]
@@ -208,8 +208,7 @@ fn capability_identity(ff:&Path,report:&Path,stop:&AtomicBool)->Option<Capabilit
  Some(CapabilityIdentity{schema:CAPABILITY_SCHEMA,ffmpeg:ff.to_string_lossy().into_owned(),size:m.len(),modified_ns:time.as_nanos().to_string(),gpu})
 }
 fn cached_capability_job(ff:&Path,report:&Path,stop:&AtomicBool,force:bool)->Result<(u32,bool)>{
- let cache_dir=std::env::var_os("LOCALAPPDATA").map(PathBuf::from).map(|p|p.join("dotStacK")).filter(|p|fs::create_dir_all(p).is_ok()).unwrap_or_else(root);
- let cache=cache_dir.join("nvenc-capabilities.json");let id=capability_identity(ff,report,stop);
+ let cache=root().join("nvenc-capabilities.json");let id=capability_identity(ff,report,stop);
  if stop.load(Ordering::Relaxed){return Err("Capability probe cancelled".into())}
  if !force{if let Some(id)=id.as_ref(){if let Ok(data)=fs::read(&cache){if let Some(mask)=cached_capability(&data,id){
   fs::write(report.join("capabilities.txt"),format!("CACHE HIT: verified mask {mask}\n")).map_err(err)?;return Ok((mask,true))

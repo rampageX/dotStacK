@@ -264,7 +264,7 @@ static void frame_body(cui_ctx *ui,void *data){
  cui_column(ui,.width=CUI_FILL,.height=CUI_FILL,.pad=WORKSPACE_PAD,.gap=8,.bg=CUI_COLOR_BACKGROUND){
   cui_row(ui,.width=CUI_FILL,.gap=8,.align=CUI_ALIGN_CENTER){
    cui_canvas(ui,"brand",CUI_PX(28),CUI_PX(28),paint_logo,NULL,0);
-   cui_text(ui,"dotStacK  /  M2",.font=CUI_FONT_MEDIUM,.width=CUI_FILL,.color=CUI_COLOR_ACCENT);
+   cui_text(ui,"dotStacK  /  1.0.0",.font=CUI_FONT_MEDIUM,.width=CUI_FILL,.color=CUI_COLOR_ACCENT);
    if(cui_button(ui,"Open project",.disabled=s->busy))dialog(w,2);
    if(cui_button(ui,"Save project",.disabled=s->busy))dialog(w,1);
    if(cui_button(ui,"FFmpeg",.disabled=s->busy))dialog(w,0);
@@ -477,7 +477,7 @@ static void frame(cui_ctx *ui,void *data){
 }
 int stack_cui_run(void){
  window w={0};w.split_ratio=INSPECTOR_DEFAULT_RATIO;w.first=true;w.first_drop=-1;w.preset=1;strcpy(w.margin,"0");strcpy(w.gap,"0");
- cui_app_desc d={.title="dotStacK - M2 UI test",.width=1180,.height=760,.min_width=950,.min_height=600,.theme=CUI_THEME_DARK,.renderer=CUI_RENDERER_OPENGL,.continuous=true};
+ cui_app_desc d={.title="dotStacK 1.0.0",.width=1180,.height=760,.min_width=950,.min_height=600,.theme=CUI_THEME_DARK,.renderer=CUI_RENDERER_OPENGL,.continuous=true};
  w.app=cui_app_create(&d);if(!w.app)return 1;
  HWND hwnd=(HWND)cui_app_native_window(w.app);
  restore_window(&w,hwnd);

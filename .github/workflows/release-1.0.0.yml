@@ -1,0 +1,100 @@
+name: dotStacK 1.0.0 Windows release
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/release-1.0.0.yml']
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust regression tests
+        run: |
+          rustup default stable
+          cargo test --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --release --locked --bins
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Native CUI build and tests
+        run: |
+          cmake -S ui -B ui-build -A x64
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build ui-build --config Release --parallel 4
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ctest --test-dir ui-build -C Release --output-on-failure
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Build and verify release GUI
+        env:
+          DOTSTACK_BUILD_ID: ${{ github.sha }}
+        run: |
+          $env:RUSTFLAGS = '-C target-feature=+crt-static'
+          $env:CUI_LIB_DIR = (Resolve-Path ui-build/lib).Path
+          cargo build --release --locked --features ui --bin dotstack
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python ui/make_icon.py ui-build/lib --verify-exe target/release/dotstack.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $metadata = cargo metadata --locked --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (($metadata.packages | Where-Object name -eq 'dotstack').version -ne '1.0.0') { throw 'Release version mismatch' }
+      - name: Stage portable package and third-party notices
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory package,package/assets,package/licenses,package/docs | Out-Null
+          Copy-Item target/release/dotstack.exe,README.md,CHANGELOG.md,LICENSE -Destination package
+          Copy-Item assets/dotstack-logo.png package/assets/
+          Copy-Item docs/TECHNICAL.md,docs/M*.md,docs/HANDOFF-M2.md -Destination package/docs
+          Set-Content -Path package/build-id.txt -Value "${{ github.sha }}"
+          $cui = 'ui-build/_deps/cui-src'
+          New-Item -ItemType Directory package/licenses/CUI/assets/fonts,package/licenses/CUI/third_party -Force | Out-Null
+          Copy-Item "$cui/LICENSE","$cui/THIRD_PARTY.md" package/licenses/CUI/
+          Copy-Item "$cui/assets/fonts/LICENSE-*.txt" package/licenses/CUI/assets/fonts/
+          Copy-Item "$cui/third_party/LICENSE-Unicode.txt","$cui/third_party/stb*.h" package/licenses/CUI/third_party/
+          $packages = (cargo metadata --locked --format-version 1 | ConvertFrom-Json).packages
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($p in $packages | Where-Object source) {
+            $dest = "package/licenses/$($p.name)-$($p.version)"
+            New-Item -ItemType Directory $dest | Out-Null
+            Get-ChildItem (Split-Path $p.manifest_path) -File | Where-Object { $_.Name -match '^(LICENSE|COPYING|NOTICE|UNLICENSE)' } | Copy-Item -Destination $dest
+          }
+          Compress-Archive -Path package/* -DestinationPath dotStacK-1.0.0-windows-x64.zip
+          $sha = (Get-FileHash dotStacK-1.0.0-windows-x64.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$sha  dotStacK-1.0.0-windows-x64.zip" | Set-Content -Encoding ascii SHA256SUMS.txt
+          $check = Join-Path $env:RUNNER_TEMP 'dotstack-release-check'
+          Expand-Archive dotStacK-1.0.0-windows-x64.zip $check
+          foreach ($file in @('dotstack.exe','README.md','CHANGELOG.md','LICENSE','docs/TECHNICAL.md','licenses/CUI/LICENSE')) {
+            if (-not (Test-Path (Join-Path $check $file))) { throw "Missing package file: $file" }
+          }
+          if ((Get-ChildItem $check -Filter '*.exe').Count -ne 1) { throw 'Unexpected executable in release ZIP' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dotstack-1.0.0-release
+          path: |
+            dotStacK-1.0.0-windows-x64.zip
+            SHA256SUMS.txt
+          if-no-files-found: error
+  publish:
+    needs: windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dotstack-1.0.0-release
+      - name: Publish verified Windows ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha256sum --check SHA256SUMS.txt
+          if gh release view v1.0.0 >/dev/null 2>&1; then
+            echo "Release v1.0.0 already exists; refusing to replace it."
+            exit 1
+          fi
+          gh release create v1.0.0 dotStacK-1.0.0-windows-x64.zip SHA256SUMS.txt \
+            --target "$GITHUB_SHA" --title "dotStacK v1.0.0" \
+            --notes-file docs/RELEASE-1.0.0.md --latest
+          gh release view v1.0.0 --json url,tagName,isDraft,isPrerelease,assets
