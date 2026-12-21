@@ -52,6 +52,25 @@ pub fn validate_rects(rects:&[PixelRect],w:u32,h:u32)->Result<()> {
         if rects[..i].iter().any(|b|r.x<b.x+b.w&&b.x<r.x+r.w&&r.y<b.y+b.h&&b.y<r.y+r.h){return Err("rectangles overlap".into())}
     } Ok(())
 }
+/// Crop translation and centered zoom on the same even-coordinate grid as export.
+pub fn adjust_crop(r:PixelRect,w:u32,h:u32,dx:i64,dy:i64,steps:i64)->Result<PixelRect>{
+    validate_rects(&[r],w,h)?;
+    let mut nw=r.w;let mut nh=r.h;
+    for _ in 0..steps.unsigned_abs().min(20){
+        let scale=|v:u32| ((v*9/10)&!1).max(2);
+        // Scale proportionally, stopping when either dimension already fills its bound.
+        let factor=if steps>0{0.9f64}else{(10.0/9.0f64).min(w as f64/nw as f64).min(h as f64/nh as f64)};
+        if steps<0&&factor<=1.0{break}
+        if steps>0{nw=scale(nw);nh=scale(nh);}else{
+            nw=((nw as f64*factor).round() as u32 & !1).clamp(2,w);
+            nh=((nh as f64*factor).round() as u32 & !1).clamp(2,h);
+        }
+    }
+    let pos=|start:u32,old:u32,new:u32,limit:u32,delta:i64| {
+        (i64::from(start)+(i64::from(old)-i64::from(new))/2).saturating_add(delta).clamp(0,i64::from(limit-new)) as u32 & !1
+    };
+    Ok(PixelRect::new(pos(r.x,r.w,nw,w,dx),pos(r.y,r.h,nh,h,dy),nw,nh))
+}
 pub fn resize_rects(rects:&[PixelRect],old:(u32,u32),new:(u32,u32))->Result<Vec<PixelRect>>{
     if old.0<2||old.1<2||new.0<2||new.1<2||new.0>8192||new.1>8192||new.0%2!=0||new.1%2!=0{return Err("invalid canvas".into())}
     let edge=|x:u32,a:u32,b:u32|((u64::from(x)*u64::from(b)+u64::from(a))/(2*u64::from(a))*2) as u32;
@@ -98,6 +117,17 @@ mod tests{
         let l="[av1] Failed setup for format cuda: hwaccel initialisation returned error.\n[vist#0:0/av1 @ 00] Requested hwaccel output format 'cuda' not available";
         assert!(decoder_error(l,&p,&[info.clone()]).unwrap().contains("input 1 (av1, sample.mp4)"));
         assert!(decoder_error("NVENC failed",&p,&[info]).is_none());
+    }
+    #[test]fn crop_adjustment_is_even_and_clamped(){
+        let r=PixelRect::new(0,0,1920,1080);
+        let zoom=adjust_crop(r,1920,1080,0,0,1).unwrap();
+        assert_eq!(zoom,PixelRect::new(96,54,1728,972));
+        let moved=adjust_crop(zoom,1920,1080,i64::MAX,i64::MIN,0).unwrap();
+        assert_eq!(moved,PixelRect::new(192,0,1728,972));
+        let back=adjust_crop(zoom,1920,1080,0,0,-1).unwrap();
+        assert_eq!(back,r);
+        let tiny=adjust_crop(r,1920,1080,0,0,100).unwrap();
+        validate_rects(&[tiny],1920,1080).unwrap();
     }
     #[test]fn invalid_edit(){assert!(validate_rects(&[PixelRect::new(0,0,960,1080),PixelRect::new(958,0,960,1080)],1920,1080).is_err());}
 }
