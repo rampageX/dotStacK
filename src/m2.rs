@@ -28,6 +28,31 @@ pub fn preview_window_plan(p:&Project,info:&[MediaInfo],frame:u32,window:u32,out
     argv.extend(["-filter_complex".into(),graph,"-map".into(),"[pv]".into(),"-an".into(),"-frames:v".into(),count.to_string(),"-c:v".into(),"rawvideo".into(),"-threads:v".into(),"1".into(),"-fps_mode".into(),"passthrough".into(),"-pix_fmt".into(),"rgba".into(),"-f".into(),"rawvideo".into(),out.to_str().ok_or("non-Unicode preview path")?.into()]);
     Ok(PreviewPlan{argv,width:w,height:h,frame,first,count})
 }
+/// Opening thumbnails only; sample from the beginning and never modify the export timeline.
+pub fn opening_samples(fps:Rate,frames:u32)->Vec<u32>{
+    if frames==0||!fps.valid(){return vec![]}
+    let mut samples=vec![0];
+    for ms in [500u64,1000,2000,4000,8000]{
+        let n=(ms*u64::from(fps.num)/(1000*u64::from(fps.den))).min(u64::from(frames-1)) as u32;
+        if samples.last()!=Some(&n){samples.push(n);}
+    }samples
+}
+/// Inspect only the bounded RGBA display readback; no CPU video decode or composition.
+pub fn mostly_black_rgba(rgba:&[u8])->bool{
+    let total=rgba.len()/4;if total==0{return true}
+    // Rec.709 display luma, with a small tolerance for black-level conversion.
+    let lit=rgba.chunks_exact(4).filter(|p|54*u32::from(p[0])+183*u32::from(p[1])+19*u32::from(p[2])>16*256).count();
+    lit.saturating_mul(100)<total.saturating_mul(2)
+}
+#[test]fn opening_black_scan_is_bounded(){
+    assert_eq!(opening_samples(Rate{num:30,den:1},900),vec![0,15,30,60,120,240]);
+    assert_eq!(opening_samples(Rate{num:30,den:1},20),vec![0,15,19]);
+    assert_eq!(opening_samples(Rate{num:30,den:1},1),vec![0]);
+    assert!(mostly_black_rgba(&[0,0,0,255].repeat(100)));
+    assert!(mostly_black_rgba(&[12,12,12,255].repeat(100)));
+    assert!(!mostly_black_rgba(&[0,0,255,255].repeat(100)));
+    assert!(!mostly_black_rgba(&[64,64,64,255].repeat(100)));
+}
 /// Preserve the accepted M1 planner; M2 explicitly converts its tiny colored temporal
 /// anchor from RGB to limited BT.709 instead of tagging an implicit YUV conversion.
 pub fn m2_export_plan(p:&Project,info:&[MediaInfo],out:&Path)->Result<Plan>{

@@ -45,6 +45,14 @@ impl Edit{
    if c.source.kind!=MediaKind::Video{return Err("Audio requires a video source".into())}c.info.audio_start(self.export.audio_track)?;
   }Ok(())
  }
+ fn thumbnail_project(&self,i:usize)->Result<(Project,Vec<MediaInfo>)>{
+  let c=self.cells.get(i).and_then(Option::as_ref).ok_or("Empty tile")?;let r=self.rects[i];
+  let mut p=source_view_project(&c.source,&c.info)?;
+  p.export.width=r.w;p.export.height=r.h;p.export.background=self.export.background;
+  p.slots[0].rect=PixelRect::new(0,0,r.w,r.h);p.slots[0].crop=c.slot.crop;p.slots[0].fit=c.slot.fit;
+  if c.source.kind==MediaKind::Video{p.slots[0].in_ms=c.slot.in_ms;p.slots[0].out_ms=c.slot.out_ms;}
+  Ok((p,vec![c.info.clone()]))
+ }
  fn spacing(&mut self,margin:u32,gap:u32)->Result<()>{
   self.rects=spacing_layout(&self.rects,(self.export.width,self.export.height),PRESETS.get(self.preset).copied(),(self.margin,self.gap),(margin,gap))?;
   self.margin=margin;self.gap=gap;Ok(())
@@ -57,13 +65,13 @@ impl Edit{
 }
 #[derive(Clone)]
 struct Image{rgba:Arc<Vec<u8>>,w:u32,h:u32,frame:u32,source_view:Option<usize>}
-enum Outcome{Preview(Image,Vec<Image>,Option<Vec<u8>>),Export(String),Capabilities(u32,bool),Error(String)}
+enum Outcome{Thumbnail(usize,Image,Vec<u8>,bool),Preview(Image,Vec<Image>,Option<Vec<u8>>),Export(String),Capabilities(u32,bool),Error(String)}
 struct Job{cancel:Arc<AtomicBool>,rx:mpsc::Receiver<Outcome>,handle:thread::JoinHandle<()>,log:PathBuf,total:Option<u32>}
-struct App{edit:Edit,undo:Vec<Edit>,redo:Vec<Edit>,ff:PathBuf,session:PathBuf,job:Option<Job>,image:Option<Image>,cache:Option<(Vec<u8>,Vec<Image>)>,progress:u32,status:String,serial:u32,cap:u32,cap_state:u32,selected:usize}
+struct App{edit:Edit,undo:Vec<Edit>,redo:Vec<Edit>,ff:PathBuf,session:PathBuf,job:Option<Job>,image:Option<Image>,cache:Option<(Vec<u8>,Vec<Image>)>,progress:u32,status:String,serial:u32,cap:u32,cap_state:u32,selected:usize,edit_revision:u32,thumb_version:[u32;4],initial:bool,pending_thumbs:u32,thumbs:[Option<(Vec<u8>,Image)>;4]}
 impl App{
  fn new()->Self{
   let session=root().join(format!("m2-results-{}-{}",option_env!("DOTSTACK_BUILD_ID").unwrap_or("local"),stamp()));let _=fs::create_dir_all(&session);
-  let ff=tools();let mut app=Self{edit:Edit::new(),undo:vec![],redo:vec![],ff,session,job:None,image:None,cache:None,progress:0,status:"Choose FFmpeg / import sources. GPU preview is independent of export.".into(),serial:0,cap:0,cap_state:0,selected:0};
+  let ff=tools();let mut app=Self{edit:Edit::new(),undo:vec![],redo:vec![],ff,session,job:None,image:None,cache:None,progress:0,status:"Choose FFmpeg / import sources. GPU preview is independent of export.".into(),serial:0,cap:0,cap_state:0,selected:0,edit_revision:0,thumb_version:[0;4],initial:false,pending_thumbs:0,thumbs:std::array::from_fn(|_|None)};
   if app.ff.is_file()&&app.ff.with_file_name("ffprobe.exe").is_file(){if let Err(e)=app.probe_capabilities(false){app.status=e;}}app
  }
  fn change(&mut self,f:impl FnOnce(&mut Edit)->Result<()>)->Result<()>{
@@ -77,9 +85,36 @@ impl App{
   if let Some(frame)=frame{self.start(true,frame,PathBuf::from("preview.mp4"),false)?;}
   Ok(())
  }
- fn invalidate(&mut self){self.image=None;self.cache=None;self.serial=self.serial.wrapping_add(1);self.status="Layout changed; refresh GPU preview".into();}
+ fn invalidate(&mut self){
+  self.image=None;self.cache=None;self.serial=self.serial.wrapping_add(1);self.status="Layout updated".into();self.edit_revision=self.edit_revision.wrapping_add(1);
+  self.pending_thumbs=0;
+  for i in 0..4{
+   let key=self.edit.thumbnail_project(i).ok().and_then(|(p,_)|preview_key(&p,&self.ff));
+   if self.thumbs[i].as_ref().is_some_and(|(old,_)|Some(old)!=key.as_ref()){self.thumbs[i]=None;self.thumb_version[i]=self.thumb_version[i].wrapping_add(1);}
+   if self.initial&&self.thumbs[i].is_none()&&key.is_some(){self.pending_thumbs|=1<<i;}
+  }
+ }
+ fn opening(&mut self){self.initial=true;self.invalidate();}
+ fn next_thumbnail(&mut self)->Result<()>{
+  if self.job.is_some()||!self.initial||self.pending_thumbs==0{return Ok(())}
+  let i=self.pending_thumbs.trailing_zeros() as usize;self.pending_thumbs&=!(1<<i);
+  let (p,info)=self.edit.thumbnail_project(i)?;let key=preview_key(&p,&self.ff).ok_or("Source or FFmpeg unavailable")?;
+  let ff=self.ff.clone();let report=self.session.join(format!("opening-{}-{}",i,stamp()));fs::create_dir_all(&report).map_err(err)?;
+  let cancel=Arc::new(AtomicBool::new(false));let stop=cancel.clone();let (tx,rx)=mpsc::channel();
+  let handle=thread::spawn(move||{
+   let r=opening_thumbnail(&ff,&p,&info,&report,&stop).and_then(|(im,found)|{
+    if preview_key(&p,&ff).as_ref()!=Some(&key){return Err("Opening thumbnail source changed while reading".into())}
+    Ok(Outcome::Thumbnail(i,im,key,found))
+   }).unwrap_or_else(Outcome::Error);if let Outcome::Error(ref e)=r{let _=fs::write(report.join("error.txt"),e);}let _=tx.send(r);
+  });
+  self.job=Some(Job{cancel,rx,handle,log:self.session.join("opening.log"),total:None});
+  self.status=format!("Loading opening preview for {}",(b'A'+i as u8) as char);Ok(())
+ }
  fn poll(&mut self){
-  if let Some(j)=self.job.as_ref(){if let Ok(result)=j.rx.try_recv(){let j=self.job.take().unwrap();let _=j.handle.join();match result{Outcome::Preview(i,images,key)=>{self.cache=key.map(|k|(k,images));self.status=format!("{} frame {} ({}x{}, bounded exact frame window)",if i.source_view.is_some(){"GPU full source"}else{"GPU composite"},i.frame,i.w,i.h);self.image=Some(i);self.serial=self.serial.wrapping_add(1);},Outcome::Export(s)=>{self.progress=100;self.status=s},Outcome::Capabilities(mask,cached)=>{self.cap=mask;self.cap_state=2;self.status=format!("NVENC {}: HEVC {} | H.264 {} | AV1 {}",if cached{"cached"}else{"probe"},if mask&1!=0{"OK"}else{"unavailable"},if mask&2!=0{"OK"}else{"unavailable"},if mask&4!=0{"OK"}else{"unavailable"});},Outcome::Error(s)=>{if self.cap_state==1{self.cap_state=0}self.status=s}}}else if j.handle.is_finished(){let j=self.job.take().unwrap();let _=j.handle.join();if self.cap_state==1{self.cap_state=0}self.status="Worker exited without result".into();}else if let Some(total)=j.total{let verify_path=j.log.with_file_name("verify-decode.progress");
+  if let Some(j)=self.job.as_ref(){if let Ok(result)=j.rx.try_recv(){let j=self.job.take().unwrap();let _=j.handle.join();match result{Outcome::Thumbnail(slot,im,key,found)=>{
+   self.status=format!("{}: opening {}frame {}",(b'A'+slot as u8) as char,if found{""}else{"(dark; no brighter sample) "},im.frame);
+   self.thumbs[slot]=Some((key,im));self.thumb_version[slot]=self.thumb_version[slot].wrapping_add(1);self.serial=self.serial.wrapping_add(1);
+  },Outcome::Preview(i,images,key)=>{self.cache=key.map(|k|(k,images));self.status=format!("{} frame {} ({}x{}, bounded exact frame window)",if i.source_view.is_some(){"GPU full source"}else{"GPU composite"},i.frame,i.w,i.h);self.image=Some(i);self.initial=false;self.pending_thumbs=0;self.serial=self.serial.wrapping_add(1);},Outcome::Export(s)=>{self.progress=100;self.status=s},Outcome::Capabilities(mask,cached)=>{self.cap=mask;self.cap_state=2;self.status=format!("NVENC {}: HEVC {} | H.264 {} | AV1 {}",if cached{"cached"}else{"probe"},if mask&1!=0{"OK"}else{"unavailable"},if mask&2!=0{"OK"}else{"unavailable"},if mask&4!=0{"OK"}else{"unavailable"});},Outcome::Error(s)=>{if self.cap_state==1{self.cap_state=0}self.status=s}}}else if j.handle.is_finished(){let j=self.job.take().unwrap();let _=j.handle.join();if self.cap_state==1{self.cap_state=0}self.status="Worker exited without result".into();}else if let Some(total)=j.total{let verify_path=j.log.with_file_name("verify-decode.progress");
  if verify_path.is_file(){let p=tail(&verify_path).ok().and_then(|v|export_progress(&v,total)).unwrap_or(0);self.progress=p;self.status=format!("NVDEC verification {p}% (output not committed)");}
  else if let Ok(progress)=tail(&j.log.with_extension("progress")){if let Some(p)=export_progress(&progress,total){self.progress=p;self.status=if progress.contains("progress=end"){"Checking output metadata...".into()}else{format!("NVENC export {p}%")};}}}else if let Ok(mut f)=fs::File::open(&j.log){use std::io::{Read,Seek,SeekFrom};let size=f.metadata().map(|m|m.len()).unwrap_or(0);let _=f.seek(SeekFrom::Start(size.saturating_sub(4096)));let mut buf=Vec::new();let _=f.read_to_end(&mut buf);if let Some(line)=String::from_utf8_lossy(&buf).split(['\r','\n']).rev().find(|l|l.starts_with("frame=")){self.status=line.to_owned();}}}
  }
@@ -94,7 +129,7 @@ impl App{
  }
  fn cached(&mut self,key:&Option<Vec<u8>>,frame:u32,source:Option<usize>)->bool{
   if let (Some(k),Some((saved,images)))=(key,&self.cache){if k==saved{if let Some(i)=images.iter().find(|i|i.frame==frame&&i.source_view==source){
-   self.image=Some(i.clone());self.serial=self.serial.wrapping_add(1);self.status=format!("GPU preview frame {frame} (exact cached display frame)");
+   self.image=Some(i.clone());self.initial=false;self.pending_thumbs=0;self.serial=self.serial.wrapping_add(1);self.status=format!("GPU preview frame {frame} (exact cached display frame)");
    let _=fs::write(self.session.join(format!("cache-hit-{}.txt",stamp())),&self.status);return true;
   }}}false
  }
@@ -103,7 +138,7 @@ impl App{
   let i=self.selected;let cell=self.edit.cells[i].as_ref().ok_or("Empty slot")?;
   let p=source_view_project(&cell.source,&cell.info)?;let info=vec![cell.info.clone()];
   let frame=frame.min(p.plan(&info,Path::new("source.mp4"))?.frames-1);let key=preview_key(&p,&self.ff);
-  if self.cached(&key,frame,Some(i)){return Ok(())}
+  self.pending_thumbs=0;if self.cached(&key,frame,Some(i)){return Ok(())}
   let ff=self.ff.clone();if !ff.is_file(){return Err("Select patched FFmpeg first".into())}
   let report=self.session.join(format!("source-view-{}",stamp()));fs::create_dir_all(&report).map_err(err)?;
   fs::write(report.join("project.json"),serde_json::to_vec_pretty(&p).map_err(err)?).map_err(err)?;
@@ -133,7 +168,7 @@ impl App{
   let key=if preview{preview_key(&p,&ff)}else{None};
   let mut visual=p.clone();if preview{visual.export.audio_slot=None;}
   let planned=visual.plan(&info,Path::new("preview.mp4"))?;
-  let frame=frame.min(planned.frames-1);if preview&&self.cached(&key,frame,None){return Ok(())}
+  let frame=frame.min(planned.frames-1);if preview{self.pending_thumbs=0;}if preview&&self.cached(&key,frame,None){return Ok(())}
   let total=if preview{None}else{Some(planned.frames)};self.progress=0;
   let report=self.session.join(format!("job-{}",stamp()));fs::create_dir_all(&report).map_err(err)?;
   fs::write(report.join("project.json"),serde_json::to_vec_pretty(&p).map_err(err)?).map_err(err)?;
@@ -217,6 +252,26 @@ fn preview_frames(ff:&Path,p:&Project,info:&[MediaInfo],frame:u32,count:u32,repo
 fn preview_job(ff:&Path,p:&Project,info:&[MediaInfo],frame:u32,report:&Path,stop:&AtomicBool)->Result<Image>{
  preview_frames(ff,p,info,frame,1,report,stop)?.pop().ok_or("empty preview".into())
 }
+fn opening_thumbnail(ff:&Path,p:&Project,info:&[MediaInfo],report:&Path,stop:&AtomicBool)->Result<(Image,bool)>{
+ let mut scan=p.clone();scan.export.background=[0,0,0];
+ let plan=scan.plan(info,Path::new("opening.mp4"))?;
+ let samples=if p.sources[0].kind==MediaKind::Video{opening_samples(plan.fps,plan.frames)}else{vec![0]};
+ let mut picked=None;let mut found=false;
+ for frame in samples{
+  if stop.load(Ordering::Relaxed){return Err("Opening preview cancelled".into())}
+  let dir=report.join(format!("sample-{frame}"));fs::create_dir_all(&dir).map_err(err)?;
+  let im=preview_job(ff,&scan,info,frame,&dir,stop)?;
+  let dark=mostly_black_rgba(&im.rgba);if picked.is_none(){picked=Some(im.clone())}
+  if !dark||p.sources[0].kind!=MediaKind::Video{picked=Some(im);found=true;break}
+ }
+ let mut im=picked.ok_or("No opening frame")?;
+ // Black bars must not make a black frame appear bright during the scan.
+ if p.export.background!=[0,0,0]{
+  let dir=report.join("final-color");fs::create_dir_all(&dir).map_err(err)?;im=preview_job(ff,p,info,im.frame,&dir,stop)?;
+ }
+ fs::write(report.join("opening-result.txt"),format!("Frame {}, nonblack sample: {found}; display only, timeline unchanged",im.frame)).map_err(err)?;
+ Ok((im,found))
+}
 fn preview_outcome(ff:&Path,p:&Project,info:&[MediaInfo],frame:u32,report:&Path,stop:&AtomicBool,source:Option<usize>,key:Option<Vec<u8>>)->Result<Outcome>{
  let mut images=preview_frames(ff,p,info,frame,5,report,stop)?;
  for i in &mut images{i.source_view=source;}
@@ -260,9 +315,10 @@ thread_local!{static APP:RefCell<App>=RefCell::new(App::new());}
 fn boundary(f:impl FnOnce(&mut App)->Result<()>)->i32{std::panic::catch_unwind(std::panic::AssertUnwindSafe(||APP.with_borrow_mut(|a|{a.poll();match f(a){Ok(())=>1,Err(e)=>{a.status=e;0}}}))).unwrap_or(-1)}
 fn string(p:*const c_char)->Result<String>{if p.is_null(){return Err("null input".into())}unsafe{CStr::from_ptr(p)}.to_str().map(str::to_owned).map_err(err)}
 fn put(dst:&mut [u8],s:&str){let mut n=s.len().min(dst.len()-1);while !s.is_char_boundary(n){n-=1}dst[..n].copy_from_slice(&s.as_bytes()[..n]);dst[n]=0;}
-#[repr(C)] pub struct Snapshot{w:u32,h:u32,count:u32,selected:u32,busy:u32,serial:u32,pw:u32,ph:u32,cap:u32,cap_state:u32,frame:u32,max_frame:u32,codec:u32,qp:u32,main_slot:u32,audio_count:u32,audio_choice:u32,fps:[u32;2],duration:u64,policy:u32,bg:[u32;3],rects:[[u32;4];4],crop:[u32;4],media:[u32;2],fit:u32,view:u32,source_max:u32,preset:u32,margin:u32,gap:u32,effective:[u32;4],progress:u32,exporting:u32,trim:[i64;3],eof:u32,occupied:[u32;4],status:[u8;1024],names:[[u8;512];4],notes:[u8;1024],ff:[u8;1024]}
+#[repr(C)] pub struct Snapshot{w:u32,h:u32,count:u32,selected:u32,busy:u32,serial:u32,pw:u32,ph:u32,cap:u32,cap_state:u32,frame:u32,max_frame:u32,codec:u32,qp:u32,main_slot:u32,audio_count:u32,audio_choice:u32,fps:[u32;2],duration:u64,policy:u32,bg:[u32;3],rects:[[u32;4];4],crop:[u32;4],media:[u32;2],fit:u32,view:u32,source_max:u32,preset:u32,margin:u32,gap:u32,effective:[u32;4],progress:u32,exporting:u32,trim:[i64;3],eof:u32,occupied:[u32;4],edit_revision:u32,initial:u32,pending_thumbs:u32,thumb_version:[u32;4],thumb_size:[[u32;2];4],thumb_frame:[u32;4],status:[u8;1024],names:[[u8;512];4],notes:[u8;1024],ff:[u8;1024]}
 #[no_mangle]pub extern "C" fn stack_snapshot(out:*mut Snapshot)->i32{boundary(|a|{
  if out.is_null(){return Err("null snapshot".into())}let s=unsafe{&mut *out};s.w=a.edit.export.width;s.h=a.edit.export.height;s.count=a.edit.rects.len() as u32;s.selected=a.selected as u32;s.busy=u32::from(a.job.is_some());s.serial=a.serial;s.cap=a.cap;s.cap_state=a.cap_state;s.frame=a.image.as_ref().map_or(0,|i|i.frame);s.pw=a.image.as_ref().map_or(0,|i|i.w);s.ph=a.image.as_ref().map_or(0,|i|i.h);s.max_frame=0;s.source_max=0;s.progress=a.progress;s.exporting=u32::from(a.job.as_ref().is_some_and(|j|j.total.is_some()));s.preset=u32::try_from(a.edit.preset).unwrap_or(u32::MAX);s.margin=a.edit.margin;s.gap=a.edit.gap;s.effective=[0;4];s.codec=match a.edit.export.encoder{Encoder::Hevc=>0,Encoder::H264=>1,Encoder::Av1=>2};s.qp=a.edit.export.qp as u32;s.main_slot=a.edit.export.main_slot as u32;s.audio_count=1+a.edit.audio_choices().count() as u32;s.audio_choice=a.edit.audio_choices().position(|(slot,track,_)|a.edit.export.audio_slot==Some(slot)&&a.edit.export.audio_track==track).map_or(0,|i|i as u32+1);s.fps=a.edit.export.fps.map_or([0,1],|r|[r.num,r.den]);s.duration=a.edit.export.duration_ms.unwrap_or(0);s.policy=u32::from(a.edit.export.duration_policy==DurationPolicy::Longest);s.bg=a.edit.export.background.map(u32::from);
+ s.edit_revision=a.edit_revision;s.thumb_version=a.thumb_version;s.initial=u32::from(a.initial);s.pending_thumbs=a.pending_thumbs;for i in 0..4{let im=a.thumbs[i].as_ref().map(|(_,im)|im);s.thumb_size[i]=im.map_or([0,0],|im|[im.w,im.h]);s.thumb_frame[i]=im.map_or(0,|im|im.frame);}
  put(&mut s.status,&a.status);put(&mut s.ff,&a.ff.to_string_lossy());s.notes[0]=0;
  if let Ok((p,info))=a.edit.project(){if let Ok(plan)=p.plan(&info,Path::new("preview.mp4")){s.max_frame=plan.frames-1;if a.edit.cells[a.selected].is_some(){let index=a.edit.cells[..a.selected].iter().filter(|c|c.is_some()).count();if let Some(slot)=plan.slots.get(index){let r=slot.crop;s.effective=[r.x,r.y,r.w,r.h];}}put(&mut s.notes,&plan.notes.join("\n"));}}
  for i in 0..4{s.occupied[i]=0;s.names[i][0]=0;s.rects[i]=[0;4];if let Some(r)=a.edit.rects.get(i){s.rects[i]=[r.x,r.y,r.w,r.h];}if let Some(Some(c))=a.edit.cells.get(i){s.occupied[i]=1;put(&mut s.names[i],&format!("{} | {}x{} | {}",c.source.path.file_name().unwrap_or_default().to_string_lossy(),c.info.width,c.info.height,c.info.codec));}}
@@ -289,10 +345,21 @@ fn put(dst:&mut [u8],s:&str){let mut n=s.len().min(dst.len()-1);while !s.is_char
  let rects=s.rects[..(s.count as usize).min(4)].iter().map(|r|PixelRect::new(r[0],r[1],r[2],r[3])).collect::<Vec<_>>();
  drop_target(&rects,(s.w,s.h),[x as f64,y as f64,w as f64,h as f64],[px as f64,py as f64],s.selected as usize,s.view!=0) as u32
 }
-#[no_mangle]pub extern "C" fn stack_image(out:*mut u8,cap:usize)->i32{boundary(|a|{let i=a.image.as_ref().ok_or("No current preview")?;if out.is_null()||cap<i.rgba.len(){return Err("image buffer too small".into())}unsafe{std::ptr::copy_nonoverlapping(i.rgba.as_ptr(),out,i.rgba.len())};Ok(())})}
+#[no_mangle]pub extern "C" fn stack_image(out:*mut u8,cap:usize)->i32{
+ std::panic::catch_unwind(std::panic::AssertUnwindSafe(||APP.with_borrow(|a|{
+  let Some(im)=a.image.as_ref()else{return 0};if out.is_null()||cap<im.rgba.len(){return 0}
+  unsafe{std::ptr::copy_nonoverlapping(im.rgba.as_ptr(),out,im.rgba.len())};1
+ }))).unwrap_or(0)
+}
+#[no_mangle]pub extern "C" fn stack_thumbnail(index:u32,out:*mut u8,cap:usize)->i32{
+ std::panic::catch_unwind(std::panic::AssertUnwindSafe(||APP.with_borrow(|a|{
+  let Some((_,im))=a.thumbs.get(index as usize).and_then(Option::as_ref)else{return 0};
+  if out.is_null()||cap<im.rgba.len(){return 0}unsafe{std::ptr::copy_nonoverlapping(im.rgba.as_ptr(),out,im.rgba.len())};1
+ }))).unwrap_or(0)
+}
 #[no_mangle]pub extern "C" fn stack_import(index:u32,path:*const c_char)->i32{boundary(|a|{
  let path=PathBuf::from(string(path)?);let source=Source{kind:kind(&path),path};let info=probe_media(&a.ff.with_file_name("ffprobe.exe"),&source)?;display_geometry(&info)?;if matches!(info.transfer.as_str(),"smpte2084"|"arib-std-b67"){return Err("HDR not supported".into())}
- a.change(|e|{let i=index as usize;let r=*e.rects.get(i).ok_or("invalid slot")?;if e.export.audio_slot==Some(i){e.mute();}e.cells[i]=Some(Cell{source,info,slot:Slot{source:i,rect:r,crop:None,fit:Fit::Cover,in_ms:0,out_ms:None,offset_ms:0,end_policy:EndPolicy::Background}});Ok(())})
+ a.change(|e|{let i=index as usize;let r=*e.rects.get(i).ok_or("invalid slot")?;if e.export.audio_slot==Some(i){e.mute();}e.cells[i]=Some(Cell{source,info,slot:Slot{source:i,rect:r,crop:None,fit:Fit::Cover,in_ms:0,out_ms:None,offset_ms:0,end_policy:EndPolicy::Background}});Ok(())})?;a.opening();Ok(())
 })}
 #[no_mangle]pub extern "C" fn stack_action(action:u32,x:i64,y:i64,z:i64,t:i64)->i32{boundary(|a|{
  let i=a.selected;
@@ -306,10 +373,10 @@ fn put(dst:&mut [u8],s:&str){let mut n=s.len().min(dst.len()-1);while !s.is_char
  6=>a.crop_change(|e|{let c=e.cells[i].as_mut().ok_or("empty slot")?;c.slot.crop=None;c.slot.fit=if x==0{Fit::Cover}else{Fit::Contain};Ok(())}),
  7=>a.change(|e|{if x<0||y<0{return Err("invalid trim".into())}let c=e.cells[i].as_mut().ok_or("empty slot")?;c.slot.in_ms=x as u64;c.slot.out_ms=(y>0).then_some(y as u64);c.slot.offset_ms=z;c.slot.end_policy=if t==0{EndPolicy::Background}else{EndPolicy::Freeze};Ok(())}),
  8=>a.change(|e|{if t<0||t as usize>=e.cells.len(){return Err("Invalid main slot".into())}e.export.encoder=match x{0=>Encoder::Hevc,1=>Encoder::H264,2=>Encoder::Av1,_=>return Err("invalid encoder".into())};e.export.qp=u8::try_from(y).ok().filter(|v|*v<=51).ok_or("QP 0..51")?;e.export.main_slot=t as usize;Ok(())}),
- 9=>a.change(|e|{e.export.fps=if x==0{None}else{let r=Rate{num:x as u32,den:y as u32};if !r.valid(){return Err("invalid FPS".into())}Some(r)};e.export.duration_ms=(z>0).then_some(z as u64);e.export.duration_policy=if t==0{DurationPolicy::Shortest}else{DurationPolicy::Longest};Ok(())}),
+ 9=>a.change(|e|{e.export.fps=if x==0{None}else{let r=Rate{num:u32::try_from(x).map_err(err)?,den:u32::try_from(y).map_err(err)?};if !r.valid(){return Err("invalid FPS".into())}Some(r)};if z<0{return Err("Duration must be nonnegative".into())}e.export.duration_ms=(z>0).then_some(z as u64);e.export.duration_policy=if t==0{DurationPolicy::Shortest}else{DurationPolicy::Longest};Ok(())}),
  10=>a.change_visual(|e|{if [x,y,z].iter().any(|v|!(0..=255).contains(v)){return Err("RGB must be 0..255".into())}e.export.background=[x as u8,y as u8,z as u8];Ok(())}),
  11=>a.start(true,x.max(0) as u32,PathBuf::from("preview.mp4"),false),
- 12=>{if let Some(j)=&a.job{j.cancel.store(true,Ordering::Relaxed);}Ok(())},
+ 12=>{a.pending_thumbs=0;if let Some(j)=&a.job{j.cancel.store(true,Ordering::Relaxed);}Ok(())},
  13|14=>{if a.job.is_some(){return Err("Busy".into())}let (from,to)=if action==13{(&mut a.undo,&mut a.redo)}else{(&mut a.redo,&mut a.undo)};if let Some(edit)=from.pop(){to.push(a.edit.clone());a.edit=edit;a.selected=a.selected.min(a.edit.rects.len()-1);a.invalidate()}Ok(())},
  15=>a.change(|e|{let j=x as usize;if j>=e.cells.len(){return Err("invalid slot".into())}e.cells.swap(i,j);if e.export.audio_slot==Some(i){e.export.audio_slot=Some(j)}else if e.export.audio_slot==Some(j){e.export.audio_slot=Some(i)}Ok(())}),
  16=>a.probe_capabilities(true),
@@ -323,7 +390,21 @@ fn put(dst:&mut [u8],s:&str){let mut n=s.len().min(dst.len()-1);while !s.is_char
   a.undo.push(a.edit.clone());if a.undo.len()>50{a.undo.remove(0);}a.redo.clear();a.edit=e;
   a.status=if a.edit.export.audio_slot.is_none(){"Output audio: Mute".into()}else{"Output audio track selected (GPU preview unchanged)".into()};Ok(())
  },
+ 22=>a.next_thumbnail(),
+ 23=>Err("Enter valid seconds and positive frame rate".into()),
+ 24=>a.crop_change(|e|{let c=e.cells[i].as_mut().ok_or("empty slot")?;c.slot.fit=if x==0{Fit::Cover}else{Fit::Contain};Ok(())}),
  _=>Err("invalid operation".into())}
+})}
+#[no_mangle]pub extern "C" fn stack_output_settings(codec:i64,qp:i64,main:i64,n:i64,d:i64,ms:i64,policy:i64)->i32{boundary(|a|{
+ a.change(|e|{
+  if main<0||main as usize>=e.cells.len(){return Err("Invalid main video".into())}
+  e.export.encoder=match codec{0=>Encoder::Hevc,1=>Encoder::H264,2=>Encoder::Av1,_=>return Err("Invalid encoder".into())};
+  e.export.qp=u8::try_from(qp).ok().filter(|v|*v<=51).ok_or("QP 0..51")?;
+  e.export.main_slot=main as usize;
+  e.export.fps=if n==0{None}else{let r=Rate{num:u32::try_from(n).map_err(err)?,den:u32::try_from(d).map_err(err)?};if !r.valid(){return Err("Invalid frame rate".into())}Some(r)};
+  if ms<0{return Err("Duration must be nonnegative".into())}e.export.duration_ms=(ms>0).then_some(ms as u64);
+  e.export.duration_policy=if policy==0{DurationPolicy::Shortest}else{DurationPolicy::Longest};Ok(())
+ })
 })}
 #[no_mangle]pub extern "C" fn stack_path(action:u32,path:*const c_char)->i32{boundary(|a|{
  let p=PathBuf::from(string(path)?);
@@ -333,10 +414,10 @@ fn put(dst:&mut [u8],s:&str){let mut n=s.len().min(dst.len()-1);while !s.is_char
  2=>{let bytes=fs::read(&p).map_err(err)?;let v:serde_json::Value=serde_json::from_slice(&bytes).map_err(err)?;
  if v["editor_version"].as_u64()==Some(1){let mut edit:Edit=serde_json::from_value(v["editor"].clone()).map_err(err)?;if !(1..=4).contains(&edit.rects.len())||edit.cells.len()!=edit.rects.len(){return Err("Invalid draft slots".into())}
  validate_rects(&edit.rects,edit.export.width,edit.export.height)?;for cell in edit.cells.iter_mut().flatten(){if cell.source.path.is_relative(){cell.source.path=p.parent().unwrap_or(Path::new(".")).join(&cell.source.path);}cell.info=probe_media(&a.ff.with_file_name("ffprobe.exe"),&cell.source)?;display_geometry(&cell.info)?;}edit.validate_audio()?;
- return a.change(|e|{*e=edit;Ok(())})}
+ a.change(|e|{*e=edit;Ok(())})?;a.opening();return Ok(())}
  let mut pr:Project=serde_json::from_value(v).map_err(err)?;pr.validate_layout()?;for s in &mut pr.sources{if s.path.is_relative(){s.path=p.parent().unwrap_or(Path::new(".")).join(&s.path);}}
  let info=pr.sources.iter().map(|s|probe_media(&a.ff.with_file_name("ffprobe.exe"),s)).collect::<Result<Vec<_>>>()?;pr.plan(&info,Path::new("preview.mp4"))?;
- a.change(|e|{e.rects=pr.slots.iter().map(|s|s.rect).collect();e.cells=pr.slots.iter().map(|s|Some(Cell{source:pr.sources[s.source].clone(),info:info[s.source].clone(),slot:s.clone()})).collect();e.export=pr.export;e.preset=usize::MAX;e.margin=0;e.gap=0;Ok(())})},
+ a.change(|e|{e.rects=pr.slots.iter().map(|s|s.rect).collect();e.cells=pr.slots.iter().map(|s|Some(Cell{source:pr.sources[s.source].clone(),info:info[s.source].clone(),slot:s.clone()})).collect();e.export=pr.export;e.preset=usize::MAX;e.margin=0;e.gap=0;Ok(())})?;a.opening();Ok(())},
  3=>a.start(false,0,p,false),4=>a.start(false,0,p,true),
  _=>Err("invalid path action".into())}
 })}
@@ -456,6 +537,25 @@ pub fn selftest()->i32{
    edit.set_audio(0)?;if edit.export.audio_slot.is_some()||edit.export.audio_track!=0{return Err("Mute failed".into())}Ok(())
   })();
   match multi{Ok(())=>summary.push_str("multi-audio: PASS, all tracks/languages, B #2 selection and roundtrip, 880 Hz AAC, Mute and independent preview plan\n"),Err(e)=>{failures+=1;summary.push_str(&format!("multi-audio: FAIL: {e}\n"));}}
+  let opening_dir=report.join("opening-black");fs::create_dir(&opening_dir).map_err(err)?;
+  let opening=(||->Result<()>{
+   let file=opening_dir.join("black-then-white.mp4");
+   let args=["-hide_banner","-nostdin","-n","-f","lavfi","-i","color=c=black:s=640x480:r=30:d=2,drawbox=x=0:y=0:w=iw:h=ih:color=white:t=fill:enable=gte(t\\,1)","-an","-c:v","libx264","-pix_fmt","yuv420p","-colorspace","bt709","-color_primaries","bt709","-color_trc","bt709","-color_range","tv",file.to_str().ok_or("fixture path")?].map(str::to_owned);
+   run_process(&ff,&args,&opening_dir.join("fixture.log"),&stop)?;
+   let source=Source{path:file,kind:MediaKind::Video};let probe=probe_media(&fp,&source)?;
+   let mut edit=Edit::new();let rect=edit.rects[0];edit.cells[0]=Some(Cell{source,info:probe,slot:Slot{source:0,rect,crop:None,fit:Fit::Cover,in_ms:0,out_ms:None,offset_ms:0,end_policy:EndPolicy::Background}});
+   let (tile,ii)=edit.thumbnail_project(0)?;
+   let scan=opening_dir.join("scan");fs::create_dir(&scan).map_err(err)?;
+   let (im,found)=opening_thumbnail(&ff,&tile,&ii,&scan,&stop)?;
+   if !found||im.frame!=30||mostly_black_rgba(&im.rgba){return Err(format!("Opening frame mismatch: {}",im.frame))}
+   let timeline=opening_dir.join("timeline");fs::create_dir(&timeline).map_err(err)?;
+   let (project,all)=edit.project()?;let zero=preview_job(&ff,&project,&all,0,&timeline,&stop)?;
+   if zero.frame!=0||!mostly_black_rgba(&zero.rgba)||project.slots[0].in_ms!=0{return Err("Opening scan changed timeline frame zero".into())}
+   let bright=opening_dir.join("bright");fs::create_dir(&bright).map_err(err)?;
+   let p=source_view_project(&sources[0],&info[0])?;let (im,found)=opening_thumbnail(&ff,&p,&[info[0].clone()],&bright,&stop)?;
+   if !found||im.frame!=0{return Err("Bright opening should not scan".into())}Ok(())
+  })();
+  match opening{Ok(())=>summary.push_str("opening-black: PASS, opening sample skips black, bright frame 0 unchanged, exact timeline still black at frame 0\n"),Err(e)=>{failures+=1;summary.push_str(&format!("opening-black: FAIL: {e}\n"));}}
   // Physical gap/margin pixels: check both GPU preview and independent decoded export,
   // including the temporal anchor which must match the same selected RGB.
   for (name,preset,enc,color,temporal) in [
