@@ -69,13 +69,14 @@ impl Edit{
 }
 #[derive(Clone)]
 struct Image{rgba:Arc<Vec<u8>>,w:u32,h:u32,frame:u32,source_view:Option<usize>}
-enum Outcome{Thumbnail(usize,Image,Vec<u8>,bool),Preview(Image,Vec<Image>,Option<Vec<u8>>),Export(String),Capabilities(u32,bool),Error(String)}
+enum Outcome{Thumbnail(usize,Image,Vec<u8>,bool),Preview(Image,Vec<Image>,Option<Vec<u8>>),Export(String),Capabilities(u32,String),Error(String)}
 struct Job{cancel:Arc<AtomicBool>,rx:mpsc::Receiver<Outcome>,handle:thread::JoinHandle<()>,log:PathBuf,total:Option<u32>}
-struct App{edit:Edit,undo:Vec<Edit>,redo:Vec<Edit>,ff:PathBuf,session:PathBuf,job:Option<Job>,image:Option<Image>,cache:Option<(Vec<u8>,Vec<Image>)>,progress:u32,status:String,serial:u32,cap:u32,cap_state:u32,selected:usize,edit_revision:u32,thumb_version:[u32;4],initial:bool,pending_thumbs:u32,thumbs:[Option<(Vec<u8>,Image)>;4]}
+struct App{edit:Edit,undo:Vec<Edit>,redo:Vec<Edit>,ff:PathBuf,session:PathBuf,diagnostics:bool,job:Option<Job>,image:Option<Image>,cache:Option<(Vec<u8>,Vec<Image>)>,progress:u32,status:String,serial:u32,cap:u32,cap_state:u32,selected:usize,edit_revision:u32,thumb_version:[u32;4],initial:bool,pending_thumbs:u32,thumbs:[Option<(Vec<u8>,Image)>;4]}
 impl App{
  fn new()->Self{
-  let session=root().join(format!("m2-results-{}-{}",option_env!("DOTSTACK_BUILD_ID").unwrap_or("local"),stamp()));let _=fs::create_dir_all(&session);
-  let ff=tools();let defaults=fs::read(root().join("dotstack-settings.json")).ok().and_then(|b|EditorDefaults::from_json(&b)).unwrap_or_default();let mut app=Self{edit:Edit::from_defaults(defaults),undo:vec![],redo:vec![],ff,session,job:None,image:None,cache:None,progress:0,status:"Choose FFmpeg / import sources. GPU preview is independent of export.".into(),serial:0,cap:0,cap_state:0,selected:0,edit_revision:0,thumb_version:[0;4],initial:false,pending_thumbs:0,thumbs:std::array::from_fn(|_|None)};
+  let diagnostics=std::env::args().any(|a|a=="--diagnostics");
+  let session=session_path(&root(),&format!("{}-{}",option_env!("DOTSTACK_BUILD_ID").unwrap_or("local"),stamp()),diagnostics);if diagnostics{let _=fs::create_dir_all(&session);}
+  let ff=tools();let defaults=fs::read(root().join("dotstack-settings.json")).ok().and_then(|b|EditorDefaults::from_json(&b)).unwrap_or_default();let mut app=Self{edit:Edit::from_defaults(defaults),undo:vec![],redo:vec![],ff,session,diagnostics,job:None,image:None,cache:None,progress:0,status:"Select patched FFmpeg first (hardware cache not yet checked).".into(),serial:0,cap:0,cap_state:0,selected:0,edit_revision:0,thumb_version:[0;4],initial:false,pending_thumbs:0,thumbs:std::array::from_fn(|_|None)};
   if app.ff.is_file()&&app.ff.with_file_name("ffprobe.exe").is_file(){if let Err(e)=app.probe_capabilities(false){app.status=e;}}app
  }
  fn change(&mut self,f:impl FnOnce(&mut Edit)->Result<()>)->Result<()>{
@@ -118,7 +119,7 @@ impl App{
   if let Some(j)=self.job.as_ref(){if let Ok(result)=j.rx.try_recv(){let j=self.job.take().unwrap();let _=j.handle.join();match result{Outcome::Thumbnail(slot,im,key,found)=>{
    self.status=format!("{}: opening {}frame {}",(b'A'+slot as u8) as char,if found{""}else{"(dark; no brighter sample) "},im.frame);
    self.thumbs[slot]=Some((key,im));self.thumb_version[slot]=self.thumb_version[slot].wrapping_add(1);self.serial=self.serial.wrapping_add(1);
-  },Outcome::Preview(i,images,key)=>{self.cache=key.map(|k|(k,images));self.status=format!("{} frame {} ({}x{}, bounded exact frame window)",if i.source_view.is_some(){"GPU full source"}else{"GPU composite"},i.frame,i.w,i.h);self.image=Some(i);self.initial=false;self.pending_thumbs=0;self.serial=self.serial.wrapping_add(1);},Outcome::Export(s)=>{self.progress=100;self.status=s},Outcome::Capabilities(mask,cached)=>{self.cap=mask;self.cap_state=2;self.status=format!("NVENC {}: HEVC {} | H.264 {} | AV1 {}",if cached{"cached"}else{"probe"},if mask&1!=0{"OK"}else{"unavailable"},if mask&2!=0{"OK"}else{"unavailable"},if mask&4!=0{"OK"}else{"unavailable"});},Outcome::Error(s)=>{if self.cap_state==1{self.cap_state=0}self.status=s}}}else if j.handle.is_finished(){let j=self.job.take().unwrap();let _=j.handle.join();if self.cap_state==1{self.cap_state=0}self.status="Worker exited without result".into();}else if let Some(total)=j.total{let verify_path=j.log.with_file_name("verify-decode.progress");
+  },Outcome::Preview(i,images,key)=>{self.cache=key.map(|k|(k,images));self.status=format!("{} frame {} ({}x{}, bounded exact frame window)",if i.source_view.is_some(){"GPU full source"}else{"GPU composite"},i.frame,i.w,i.h);self.image=Some(i);self.initial=false;self.pending_thumbs=0;self.serial=self.serial.wrapping_add(1);},Outcome::Export(s)=>{self.progress=100;self.status=s},Outcome::Capabilities(mask,cache_status)=>{self.cap=mask;self.cap_state=2;self.status=format!("NVENC: HEVC {} | H.264 {} | AV1 {} ({cache_status})",if mask&1!=0{"OK"}else{"unavailable"},if mask&2!=0{"OK"}else{"unavailable"},if mask&4!=0{"OK"}else{"unavailable"});},Outcome::Error(s)=>{if self.cap_state==1{self.cap_state=0}self.status=s}}}else if j.handle.is_finished(){let j=self.job.take().unwrap();let _=j.handle.join();if self.cap_state==1{self.cap_state=0}self.status="Worker exited without result".into();}else if let Some(total)=j.total{let verify_path=j.log.with_file_name("verify-decode.progress");
  if verify_path.is_file(){let p=tail(&verify_path).ok().and_then(|v|export_progress(&v,total)).unwrap_or(0);self.progress=p;self.status=format!("NVDEC verification {p}% (output not committed)");}
  else if let Ok(progress)=tail(&j.log.with_extension("progress")){if let Some(p)=export_progress(&progress,total){self.progress=p;self.status=if progress.contains("progress=end"){"Checking output metadata...".into()}else{format!("NVENC export {p}%")};}}}else if let Ok(mut f)=fs::File::open(&j.log){use std::io::{Read,Seek,SeekFrom};let size=f.metadata().map(|m|m.len()).unwrap_or(0);let _=f.seek(SeekFrom::Start(size.saturating_sub(4096)));let mut buf=Vec::new();let _=f.read_to_end(&mut buf);if let Some(line)=String::from_utf8_lossy(&buf).split(['\r','\n']).rev().find(|l|l.starts_with("frame=")){self.status=line.to_owned();}}}
  }
@@ -126,9 +127,9 @@ impl App{
   if self.job.is_some(){return Err("Operation already running".into())}
   if !self.ff.is_file()||!self.ff.with_file_name("ffprobe.exe").is_file(){return Err("Select patched FFmpeg and matching ffprobe first".into())}
   self.cap=0;self.cap_state=0;
-  let ff=self.ff.clone();let report=self.session.join(format!("capabilities-{}",stamp()));fs::create_dir_all(&report).map_err(err)?;self.cap_state=1;
-  let cancel=Arc::new(AtomicBool::new(false));let stop=cancel.clone();let (tx,rx)=mpsc::channel();let progress_log=report.join("capability-hevc_nvenc.log");
-  let handle=thread::spawn(move||{let result=cached_capability_job(&ff,&report,&stop,force).map(|(mask,cached)|Outcome::Capabilities(mask,cached)).unwrap_or_else(Outcome::Error);let _=tx.send(result);});
+  let ff=self.ff.clone();let report=self.session.join(format!("capabilities-{}",stamp()));self.cap_state=1;
+  let cancel=Arc::new(AtomicBool::new(false));let stop=cancel.clone();let (tx,rx)=mpsc::channel();let progress_log=report.join("capability-hevc_nvenc.log");let self_diagnostics=self.diagnostics;
+  let handle=thread::spawn(move||{let result=cached_capability_job(&ff,&report,&stop,force,self_diagnostics).map(|(mask,status)|Outcome::Capabilities(mask,status)).unwrap_or_else(Outcome::Error);let _=tx.send(result);});
   self.job=Some(Job{cancel,rx,handle,log:progress_log,total:None});self.status="Checking NVENC capability cache...".into();Ok(())
  }
  fn cached(&mut self,key:&Option<Vec<u8>>,frame:u32,source:Option<usize>)->bool{
@@ -195,27 +196,30 @@ fn run_gpu_process(ff:&Path,argv:&[String],log:&Path,stop:&AtomicBool,p:&Project
   },other=>other
  }
 }
-fn capability_identity(ff:&Path,report:&Path,stop:&AtomicBool)->Option<CapabilityIdentity>{
+fn capability_identity(ff:&Path,stop:&AtomicBool)->Option<CapabilityIdentity>{
  let m=fs::metadata(ff).ok()?;let time=m.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
- let path=report.join("gpu-identity.txt");let output=fs::File::create(&path).ok()?;
  let smi=std::env::var_os("ProgramFiles").map(PathBuf::from).map(|p|p.join("NVIDIA Corporation").join("NVSMI").join("nvidia-smi.exe")).filter(|p|p.is_file()).unwrap_or_else(||PathBuf::from("nvidia-smi.exe"));
- let mut child=command(&smi).args(["--query-gpu=uuid,driver_version,name","--format=csv,noheader"]).stdout(Stdio::from(output)).stderr(Stdio::null()).spawn().ok()?;
+ let mut child=command(&smi).args(["--query-gpu=uuid,driver_version,name","--format=csv,noheader"]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
  let start=std::time::Instant::now();
  loop{if stop.load(Ordering::Relaxed)||start.elapsed()>Duration::from_secs(5){let _=child.kill();let _=child.wait();return None}
   match child.try_wait(){Ok(Some(s)) if s.success()=>break,Ok(Some(_))|Err(_)=>return None,Ok(None)=>thread::sleep(Duration::from_millis(50))}
  }
- let gpu=fs::read_to_string(path).ok()?.trim().to_owned();if gpu.is_empty()||!gpu.contains("GPU-"){return None}
+ let gpu=String::from_utf8(child.wait_with_output().ok()?.stdout).ok()?.trim().to_owned();if gpu.is_empty()||!gpu.contains("GPU-"){return None}
  Some(CapabilityIdentity{schema:CAPABILITY_SCHEMA,ffmpeg:ff.to_string_lossy().into_owned(),size:m.len(),modified_ns:time.as_nanos().to_string(),gpu})
 }
-fn cached_capability_job(ff:&Path,report:&Path,stop:&AtomicBool,force:bool)->Result<(u32,bool)>{
- let cache=root().join("nvenc-capabilities.json");let id=capability_identity(ff,report,stop);
+fn cached_capability_job(ff:&Path,report:&Path,stop:&AtomicBool,force:bool,diagnostics:bool)->Result<(u32,String)>{
+ let dir=root();let cache=capability_cache_path(&dir);let id=capability_identity(ff,stop);
  if stop.load(Ordering::Relaxed){return Err("Capability probe cancelled".into())}
  if !force{if let Some(id)=id.as_ref(){if let Ok(data)=fs::read(&cache){if let Some(mask)=cached_capability(&data,id){
-  fs::write(report.join("capabilities.txt"),format!("CACHE HIT: verified mask {mask}\n")).map_err(err)?;return Ok((mask,true))
+  if diagnostics{fs::create_dir_all(report).map_err(err)?;fs::write(report.join("gpu-identity.txt"),&id.gpu).map_err(err)?;fs::write(report.join("capabilities.txt"),format!("CACHE HIT: verified mask {mask}\n")).map_err(err)?;}
+  return Ok((mask,"cached".into()))
  }}}}
+ fs::create_dir_all(report).map_err(err)?;
+ fs::write(report.join("gpu-identity.txt"),id.as_ref().map_or("GPU or FFmpeg identity unavailable",|i|i.gpu.as_str())).map_err(err)?;
  let (mask,complete)=capability_job(ff,report,stop)?;
- if let Some(identity)=id{if mask!=0&&complete{let temp=cache.with_extension(format!("{}.tmp",stamp()));if let Ok(data)=serde_json::to_vec_pretty(&CapabilityCache{identity,mask}){if fs::write(&temp,data).is_ok(){let _=fs::rename(&temp,&cache);let _=fs::remove_file(&temp);}}}else{let _=fs::remove_file(&cache);}}
- Ok((mask,false))
+ let status=store_capability_result(&dir,id,mask,complete);
+ fs::write(report.join("cache-status.txt"),&status).map_err(err)?;
+ Ok((mask,status))
 }
 fn capability_job(ff:&Path,report:&Path,stop:&AtomicBool)->Result<(u32,bool)>{
  let mut mask=0;let mut complete=true;let mut summary=String::new();
@@ -437,7 +441,7 @@ fn zip(dir:&Path){let dest=dir.with_extension("zip");let _=command(Path::new("po
  if data.is_null(){return 0}let mut p=[0i32;6];unsafe{std::ptr::copy_nonoverlapping(data,p.as_mut_ptr(),6);}
  if !valid_placement(&p){return 0}i32::from(save_json(&root().join("dotstack-window.json"),&p).is_ok())
 }
-pub fn shutdown(){APP.with_borrow_mut(|a|{if let Some(j)=a.job.take(){j.cancel.store(true,Ordering::Relaxed);let _=j.handle.join();}if let Err(e)=save_json(&root().join("dotstack-settings.json"),&a.edit.defaults()){let _=fs::write(a.session.join("settings-error.txt"),e.to_string());}let _=fs::write(a.session.join("last-status.txt"),&a.status);zip(&a.session);});}
+pub fn shutdown(){APP.with_borrow_mut(|a|{if let Some(j)=a.job.take(){j.cancel.store(true,Ordering::Relaxed);let _=j.handle.join();}if let Err(e)=save_json(&root().join("dotstack-settings.json"),&a.edit.defaults()){let _=fs::create_dir_all(&a.session);let _=fs::write(a.session.join("settings-error.txt"),e.to_string());}let _=finish_session(&a.session,&a.status);if a.diagnostics&&a.session.is_dir(){zip(&a.session);}});}
 pub fn selftest()->i32{
  let ff=tools();let fp=ff.with_file_name("ffprobe.exe");let report=root().join(format!("m2-preview-test-{}-{}",option_env!("DOTSTACK_BUILD_ID").unwrap_or("local"),stamp()));
  let run=||->Result<()>{

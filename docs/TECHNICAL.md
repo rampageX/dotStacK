@@ -20,9 +20,10 @@ All application-managed settings and caches reside alongside `dotstack.exe`:
 | `nvenc-capabilities.json` | Definitive codec probe results keyed by cache schema, GPU UUID/driver and FFmpeg identity |
 | `dotstack-settings.json` | Applied default canvas, layout, spacing, color and encoding/timing settings |
 | `dotstack-window.json` | Window placement and inspector divider |
-| `m2-results-*.zip` and corresponding session directory | Diagnostic plans, logs and last status |
+| `logs/session-*` | Diagnostic plans and logs (created only when needed) |
+| `m2-results-*.zip` | Explicit `--diagnostics` test mode only |
 
-Version 1.0 does not read, migrate or write the old testing-only LOCALAPPDATA cache. Its first launch checks hardware once unless a matching portable cache already exists. No registry configuration is required. Users can delete the legacy test cache themselves. Projects reference source paths; sources are not modified.
+Version 1.0 does not read, migrate or write the old testing-only LOCALAPPDATA cache. Its first launch checks hardware once unless a matching portable cache already exists. No registry configuration is required. Users can optionally copy the old nvenc-capabilities.json beside the EXE manually; it is reused only on an exact FFmpeg/GPU/driver match. The application never reads or deletes the old AppData file. A successful definitive probe writes the local file and surfaces its cache status; an incomplete or unidentified probe reports why it was not cached. Projects reference source paths; sources are not modified.
 
 ## Build and verification
 

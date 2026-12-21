@@ -1,6 +1,6 @@
 //! Portable application defaults, deliberately excluding media and source-specific edits.
-use crate::{engine::*,m2::{PRESETS,validate_rects}};
-use std::{fs,path::Path};
+use crate::{engine::*,m2::{PRESETS,validate_rects,CapabilityCache,CapabilityIdentity}};
+use std::{fs,path::{Path,PathBuf}};
 
 pub fn default_export()->ExportSettings{ExportSettings{width:1920,height:1080,encoder:Encoder::Hevc,fps:None,duration_ms:None,duration_policy:DurationPolicy::Shortest,main_slot:0,qp:22,audio_slot:None,audio_track:0,background:[0,0,0]}}
 #[derive(Clone,serde::Serialize,serde::Deserialize)]
@@ -32,6 +32,30 @@ pub fn save_json<T:serde::Serialize>(path:&Path,value:&T)->std::io::Result<()>{
  if result.is_err(){let _=fs::remove_file(&temp);}
  result
 }
+
+/// Ordinary launches reserve a path without creating a folder. Explicit diagnostics
+/// retain the previous test report format and opt in to compression.
+pub fn session_path(root:&Path,id:&str,diagnostics:bool)->PathBuf{
+ if diagnostics{root.join(format!("m2-results-{id}"))}else{root.join("logs").join(format!("session-{id}"))}
+}
+pub fn finish_session(path:&Path,status:&str)->std::io::Result<()>{
+ if path.is_dir(){fs::write(path.join("last-status.txt"),status)?;}Ok(())
+}
+pub fn capability_cache_path(root:&Path)->PathBuf{root.join("nvenc-capabilities.json")}
+/// Preserve the real probe result even if the cache cannot be persisted. Never
+/// cache ambiguous failures or identities, and surface the reason to the operator.
+pub fn store_capability_result(root:&Path,identity:Option<CapabilityIdentity>,mask:u32,complete:bool)->String{
+ let cache=capability_cache_path(root);
+ let Some(identity)=identity else{return "probe; cache not saved (GPU or FFmpeg identity unavailable)".into()};
+ if !complete||mask==0||mask&!7!=0{
+  if let Err(e)=fs::remove_file(&cache){if e.kind()!=std::io::ErrorKind::NotFound{return format!("probe; cache invalidation failed: {e}")}}
+  return "probe; cache not saved (incomplete or no usable encoder)".into()
+ }
+ match save_json(&cache,&CapabilityCache{identity,mask}){
+  Ok(())=>"probe; cache saved".into(),
+  Err(e)=>format!("probe; cache not saved: {e}"),
+ }
+}
 #[cfg(test)]mod tests{
  use super::*;
  #[test]fn preferences_roundtrip_and_invalid(){
@@ -44,4 +68,26 @@ pub fn save_json<T:serde::Serialize>(path:&Path,value:&T)->std::io::Result<()>{
  #[test]fn reset_groups_independent(){let mut e=default_export();e.background=[10,20,30];e.width=1280;e.height=720;e.encoder=Encoder::Av1;e.qp=17;e.fps=Some(Rate{num:60,den:1});e.duration_ms=Some(5000);e.audio_slot=Some(1);reset_encoding(&mut e);assert_eq!(e.encoder,Encoder::Hevc);assert_eq!(e.qp,22);assert_eq!(e.fps.unwrap().num,60);reset_timing(&mut e);assert_eq!(e.fps,None);assert_eq!(e.duration_ms,None);assert_eq!(e.background,[10,20,30]);assert_eq!(e.width,1280);assert_eq!(e.audio_slot,Some(1));}
  #[test]fn placement_validation(){assert!(valid_placement(&[-1800,100,-620,860,1,340]));assert!(!valid_placement(&[0,0,0,0,1,340]));assert!(!valid_placement(&[0,0,1180,760,0,1200]));}
  #[test]fn replace_portable_settings(){let p=std::env::temp_dir().join(format!("dotstack-settings-test-{}.json",std::process::id()));save_json(&p,&[1]).unwrap();save_json(&p,&[2]).unwrap();assert_eq!(serde_json::from_slice::<Vec<u32>>(&fs::read(&p).unwrap()).unwrap(),vec![2]);fs::remove_file(p).unwrap();}
+
+ #[test]fn normal_session_is_lazy_and_diagnostic_is_explicit(){
+  let root=std::env::temp_dir().join(format!("dotstack-session-{}",std::process::id()));
+  let normal=session_path(&root,"fresh",false);let diagnostic=session_path(&root,"test",true);
+  assert_eq!(normal,root.join("logs/session-fresh"));assert_eq!(diagnostic,root.join("m2-results-test"));
+  finish_session(&normal,"idle").unwrap();assert!(!normal.exists());
+  fs::create_dir_all(&normal).unwrap();finish_session(&normal,"finished").unwrap();assert_eq!(fs::read_to_string(normal.join("last-status.txt")).unwrap(),"finished");fs::remove_dir_all(root).unwrap();
+ }
+ #[test]fn definitive_cache_is_portable_and_failure_visible(){
+  use crate::m2::{CAPABILITY_SCHEMA,cached_capability};
+  let dir=std::env::temp_dir().join(format!("dotstack-capability-test-{}",std::process::id()));
+  fs::create_dir_all(&dir).unwrap();
+  let id=CapabilityIdentity{schema:CAPABILITY_SCHEMA,ffmpeg:"ffmpeg.exe".into(),size:1,modified_ns:"1".into(),gpu:"GPU-X, driver".into()};
+  assert!(store_capability_result(&dir,Some(id.clone()),3,true).contains("cache saved"));
+  let path=capability_cache_path(&dir);assert_eq!(cached_capability(&fs::read(&path).unwrap(),&id),Some(3));
+  assert!(store_capability_result(&dir,Some(id.clone()),7,true).contains("cache saved"));
+  assert_eq!(cached_capability(&fs::read(&path).unwrap(),&id),Some(7));
+  assert!(store_capability_result(&dir,Some(id.clone()),3,false).contains("not saved"));assert!(!path.exists());
+  assert!(store_capability_result(&dir,None,3,true).contains("identity unavailable"));assert!(!path.exists());
+  assert!(store_capability_result(&dir.join("missing"),Some(id),3,true).contains("not saved"));
+  fs::remove_dir_all(dir).unwrap();
+ }
 }

@@ -1,7 +1,7 @@
 name: M2 Windows UI test package
 on:
   push:
-    branches: ['test/m2-ui']
+    branches: ['test/m2-ui', 'test/v1.0.1-portable']
   workflow_dispatch:
 permissions:
   contents: read

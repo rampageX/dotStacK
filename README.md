@@ -34,7 +34,7 @@
 5. Scrub the **Output frame** slider to preview a synchronized output frame. Set encoding, audio and timing in **Output**.
 6. Use **Test export 5s** for a short verification export or **Export MP4** for the full composition. Choose a new destination file.
 
-The first encoder check may take a moment. Subsequent launches reuse a valid local cache; use **Recheck NVENC** to force a new test. Settings, hardware cache, window placement and session reports live beside the executable. Saved projects are separate JSON files and reference the original media without modifying it.
+The first encoder check may take a moment. Subsequent launches reuse a valid local cache; use **Recheck NVENC** to force a new test. Settings, hardware cache and window placement live beside the executable. Diagnostic logs from actual work are grouped under the portable logs folder; ordinary launch/exit does not create a report ZIP. Saved projects are separate JSON files and reference the original media without modifying it.
 
 ## Current scope
 
